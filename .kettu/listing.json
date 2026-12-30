@@ -1,0 +1,19 @@
+{
+  "language": "en",
+  "name": "CoBench",
+  "description": "Multi-Bot project workbench on this and paired computers.",
+  "homepage": "https://github.com/x-Ai/kettu-cobench",
+  "license": "AGPL-3.0-only",
+  "tags": ["bots", "collaboration", "workbench", "multi-agent"],
+  "screenshots": [
+    ".kettu/screenshots/01-workbench-light.png",
+    ".kettu/screenshots/02-live-groups-dark.png",
+    ".kettu/screenshots/03-members-models-dark.png"
+  ],
+  "locales": {
+    "zh-CN": {
+      "name": "共作台",
+      "description": "多 Bot 项目协同工作台：绑定目录、按职责分派与共享记忆。"
+    }
+  }
+}

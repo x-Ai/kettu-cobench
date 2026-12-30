@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CoBench · 本地预览</title>
+  <link rel="stylesheet" href="./host-theme.css">
+  <link rel="stylesheet" href="../sh.kettu/ui/style.css">
+  <link rel="stylesheet" href="../sh.kettu/ui/bot-avatar.css">
+  <script src="./mock-kettu.js"></script>
+  <script src="../sh.kettu/ui/micah-avatars.js"></script>
+  <script type="module" src="../sh.kettu/ui/app.js"></script>
+</head>
+<body>
+  <div id="previewBar" class="preview-bar" role="region" aria-label="预览控制栏">
+    <div class="pv-left">
+      <span class="pv-brand">
+        <strong>CoBench</strong>
+        <span class="pv-tag">预览</span>
+      </span>
+    </div>
+    <div class="pv-center">
+      <div class="pv-segment pv-scenarios" data-group="scenario" role="group" aria-label="预览状态">
+        <button type="button" class="pv-state-btn" data-scenario="active" aria-pressed="true"><span class="pv-dot" aria-hidden="true"></span>常规讨论</button>
+        <button type="button" class="pv-state-btn" data-scenario="live" aria-pressed="false"><span class="pv-dot" aria-hidden="true"></span>进行中</button>
+        <button type="button" class="pv-state-btn" data-scenario="empty" aria-pressed="false"><span class="pv-dot" aria-hidden="true"></span>空群态</button>
+        <button type="button" class="pv-state-btn" data-scenario="error" aria-pressed="false"><span class="pv-dot" aria-hidden="true"></span>断连态</button>
+      </div>
+    </div>
+    <div class="pv-right">
+      <div class="pv-segment" data-group="locale" role="group" aria-label="语言切换">
+        <button type="button" data-locale="zh-CN" aria-pressed="true">中文</button>
+        <button type="button" data-locale="en" aria-pressed="false">EN</button>
+      </div>
+      <div class="pv-segment" data-group="theme" role="group" aria-label="主题切换">
+        <button type="button" class="pv-icon-btn" data-theme="light" aria-pressed="true" aria-label="浅色主题" title="浅色主题">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+        </button>
+        <button type="button" class="pv-icon-btn" data-theme="dark" aria-pressed="false" aria-label="暗色主题" title="暗色主题">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"></path>
+          </svg>
+        </button>
+      </div>
+      <button type="button" id="pvHide" class="pv-hide-btn" title="收起控制栏以便无遮挡标注" aria-label="收起预览控制栏">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 15l-6-6-6 6"></path>
+        </svg>
+        <span>收起</span>
+      </button>
+    </div>
+  </div>
+  <button type="button" id="pvShow" class="preview-restore" hidden>预览控制</button>
+  <main id="app" class="app"></main>
+  <dialog id="dialog" aria-labelledby="dialogTitle"></dialog>
+  <script>
+    (function () {
+      const bar = document.getElementById('previewBar')
+      const showBtn = document.getElementById('pvShow')
+      const hideBtn = document.getElementById('pvHide')
+
+      function syncButtons(group, attr, value) {
+        for (const btn of bar.querySelectorAll('[data-group="' + group + '"] button')) {
+          btn.setAttribute('aria-pressed', String(btn.getAttribute(attr) === value))
+        }
+      }
+
+      bar.addEventListener('click', function (e) {
+        const btn = e.target.closest('button')
+        if (!btn) return
+        if (btn.dataset.theme) {
+          window.__preview.setTheme(btn.dataset.theme)
+          syncButtons('theme', 'data-theme', btn.dataset.theme)
+        } else if (btn.dataset.locale) {
+          window.__preview.setLocale(btn.dataset.locale)
+          syncButtons('locale', 'data-locale', btn.dataset.locale)
+        } else if (btn.dataset.scenario) {
+          window.__preview.setScenario(btn.dataset.scenario)
+          syncButtons('scenario', 'data-scenario', btn.dataset.scenario)
+        }
+      })
+
+      hideBtn.addEventListener('click', function () {
+        bar.hidden = true
+        showBtn.hidden = false
+      })
+      showBtn.addEventListener('click', function () {
+        bar.hidden = false
+        showBtn.hidden = true
+      })
+    })()
+  </script>
+</body>
+</html>
