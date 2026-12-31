@@ -47,6 +47,8 @@ Multi-Bot project collaboration workbench for [Kettu](https://www.kettu.sh) — 
 
 - A local session with no assigned directory uses a scratch folder. A missing directory can trigger one scratch retry after an explicit rejection. Access denials never trigger that retry. The host determines the effective permission mode. Review held messages and permission requests in Kettu.
 - Pauses, quota waits and approvals count toward the configured turn timeout. Set it to 0 for unlimited waiting. A timeout without a confirmed stop can leave work running.
+- Local history can include tool inputs and outputs. CoBench shares only a verified reply and tool names and statuses. Check the original session if a message joined someone else's turn or a turn with tools can no longer be matched to the latest reply.
+- After a queued message disappears, CoBench allows 10 seconds for history to sync. If it still cannot identify a separate turn, it reports the uncertainty and moves on, even with the timeout set to 0. Stopping a queued message withdraws only that message. If ownership is unclear or other messages are queued, the group stops waiting and leaves the session alone.
 - CoBench adds a turn identifier to local session prompts. Keep it when sending a held message. Finish pending turns before upgrading or rolling back. If a previous version left a submission without a verifiable turn, check the session before sending again. Existing group data requires no conversion.
 
 ## Development tests

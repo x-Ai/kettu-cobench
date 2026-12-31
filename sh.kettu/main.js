@@ -13,6 +13,8 @@ const LIMIT_BOUNDS = {
   turnTimeoutMinutes: [0, 1440]
 }
 const SUBMIT_TIMEOUT_MS = 120000
+// A delivery receipt or a queue change may precede its history update.
+const TURN_SYNC_MS = 10000
 const REMOTE_JOB_TTL_MS = 1200000
 const clip = (s,n) => s.slice(0,n).replace(/[\uD800-\uDBFF]$/, '')
 const cap = (s,n) => typeof s === 'string' ? clip(s.trim(), n) : ''
@@ -91,7 +93,7 @@ let workspaceProjects = [], recentProjects = [], mcpServers = [], sessionDegrade
 let modelCatalog = {fetchedAt:0, agents:[], providers:[]}
 const capabilities = {
   canReadProjects:false, canReadProjectPaths:false, canAddProject:true,
-  canReadProviders:false, canDriveSessions:false
+  canReadProviders:false, canDriveSessions:null
 }
 // The groups of a paired computer stay on that computer. This one lists them and shows the
 // open one from memory, and saves only which group the page was on.
@@ -187,6 +189,7 @@ const messages = {
   lead_unavailable: ['默认接单成员 @{tag} 无法接单：{reason}。消息已记录，没有交给任何成员。请用 @ 点名，或在群设置里更换。', 'Default assignee @{tag} cannot take this: {reason}. Saved, sent to no one. Mention a member with @ or change it in Group settings.'],
   lead_cleared: ['默认接单成员 @{tag} 已移出，本群不再有默认接单成员。不点名的消息改按「{mode}」处理。', 'Default assignee @{tag} was removed. This group has none now. Messages without a mention follow “{mode}”.'],
   stopped: ['你停止了这一轮。', 'You stopped this round.'],
+  stop_unconfirmed: ['已停止群内等待，未能确认原会话已停止。迟到回复不会入群。', 'The group stopped waiting. The session may still be running. Late replies stay out of the group.'],
   members_changed: ['成员已变更，本轮已停止。', 'Membership changed. This round stopped.'],
   help_disabled: ['已撤销该成员的权限，相关求助已停止。', 'Permission revoked. Requests from this member were stopped.'],
   late: ['已经交给 Bot 的任务可能还在运行，迟到的回复不会进群。', ' Work already handed to a Bot may keep running. Late replies stay out of the group.'],
@@ -213,6 +216,7 @@ const messages = {
   session_mode: ['@{tag} 的会话实际使用 {mode} 权限模式。', '@{tag} is using the {mode} permission mode.'],
   session_held: ['@{tag} 的首条消息已暂挂，请打开会话检查设置并手动发送。', 'Open the session for @{tag} to review the settings and send the held message.'],
   unknown_submit: ['上次提交结果不明，未自动重发。', 'The last submission could not be verified. It was not sent again.'],
+  unverified_reply: ['无法确认本轮的最终答复，未转发。请检查原会话。', 'Could not verify the final reply for this turn. Check the original session. Nothing was shared.'],
   unavailable: ['成员已暂停、私密或不可用', 'The Bot is paused, private or unavailable'],
   missing_request: ['任务编号缺失，请检查 Kettu 工作记录', 'Missing task ID. Check the work log in Kettu.'],
   wrong_request: ['任务编号不匹配', 'The task ID does not match'],
@@ -1507,7 +1511,7 @@ async function guestAct(r, m) {
     requireInput(m.confirmed === true,'confirm_required')
     await removeRoom(r)
   } else {
-    changeResult = change(r,m,{remote:true})
+    changeResult = await change(r,m,{remote:true})
     requireInput(changeResult,'far_only')
   }
   await commit()
@@ -1524,7 +1528,7 @@ async function publish(extra = {}, frame) {
     recentProjects: recentProjects.filter(p => !findRoomByProject(p)),
     models: modelCatalog,
     mcpServers,
-    capabilities: {...capabilities, canDriveSessions:capabilities.canDriveSessions && sessionToolsAvailable},
+    capabilities: {...capabilities, canDriveSessions:!!capabilities.canDriveSessions && sessionToolsAvailable},
     defaults: {executionMode: defaultExecutionMode, limits: defaultLimits()},
     warning, ...extra
   }
@@ -1723,11 +1727,40 @@ function sessionError(err) {
   return problem('tool_failed', { detail: clip(err.message || String(err), 240) })
 }
 const sessionMarker = job => '[CoBench ' + job.key + ']'
-async function queuedTurn(job) {
-  const queue = await kettu.call('sessions.queue', {id:job.sid})
-  const marker = sessionMarker(job)
-  const item = queue.items.find(item => item.own && item.text?.includes(marker))
-  return item && {id:item.id, paused:queue.paused}
+function ownsTurn(job, turn) {
+  return turn?.number > job.turnBaseline && turn.user?.startsWith(sessionMarker(job) + '\n')
+}
+// sessions.read renders tool output and injected messages into assistant even
+// with toolOutput:0. Never split that transcript on blank lines or tool names.
+const sharedTurn = text => /\[(?:(?:a plugin|the user), during the turn|a message from another session)\]/.test(text)
+async function publicReply(job, turn, latest) {
+  const history = turn.assistant
+  requireInput(typeof history === 'string' && !sharedTurn(history), 'unverified_reply')
+  if (Array.isArray(turn.tools) && !turn.tools.length && !turn.toolsOmitted && !/^\s*\[/m.test(history)) {
+    return history
+  }
+  // get_session has no turn selector. Check both sides of the call in case
+  // another message arrived meanwhile. A pre-tool progress update is not final.
+  requireInput(latest, 'unverified_reply')
+  let result
+  try {
+    result = await tool('get_session', {id:job.sid, reply_limit:24576})
+  } catch (err) {
+    if (isPermissionDeniedError(err)) throw problem('session_permission')
+    throw problem('unverified_reply')
+  }
+  const reply = result.last_reply
+  requireInput(result.id === job.sid && !result.host_id && typeof reply === 'string' && reply.trim() &&
+    !result.reply_cut && (history === reply || history.endsWith('\n\n' + reply)), 'unverified_reply')
+  const page = await readTurns(job.sid, 1)
+  const current = page.turns[0]
+  requireInput(page.total === turn.number && current?.number === turn.number &&
+    current.user === turn.user && current.assistant === history, 'unverified_reply')
+  return reply
+}
+function queuedTurn(queue, job) {
+  const prefix = sessionMarker(job) + '\n'
+  return queue.items.find(item => item.own === true && item.text?.startsWith(prefix))
 }
 async function startMemberTurn({ room, member: b, job, body, resolvedWs, driver }) {
   const mode = executionModeToPermissionMode(room, true)
@@ -1798,6 +1831,7 @@ async function startMemberTurn({ room, member: b, job, body, resolvedWs, driver 
       }
       requireInput(receipt?.id === id && ['sent','queued','steered','interrupted'].includes(receipt.delivered), 'unknown_submit')
       return submitted(effective, baseline, receipt.delivered === 'queued' ? 'queued' : 'running', {
+        delivery: receipt.delivered,
         modeChanged: effective.mode !== mode && effective.mode !== binding.mode
       })
     }
@@ -1835,6 +1869,25 @@ async function startMemberTurn({ room, member: b, job, body, resolvedWs, driver 
     throw sessionError(err)
   }
 }
+async function findMemberTurn(job) {
+  let before
+  do {
+    const page = await readTurns(job.sid, 5, before)
+    requireInput(page.total >= job.turnBaseline, 'invalid_data')
+    const turn = page.turns.find(t => ownsTurn(job, t))
+    if (turn) return { turn, latest:turn.number === page.total }
+    // A steered message appears inside another turn's assistant history.
+    // It cannot establish sole ownership of that turn or its final reply.
+    if (page.turns.some(t => t.number >= job.turnBaseline &&
+        t.assistant?.includes('[a plugin, during the turn]\n' + sessionMarker(job)))) {
+      return { shared:true }
+    }
+    if (page.moreBefore == null || page.moreBefore <= job.turnBaseline + 1) break
+    requireInput(Number.isSafeInteger(page.moreBefore) && page.moreBefore < (before || page.total + 1), 'invalid_data')
+    before = page.moreBefore
+  } while (before)
+  return {}
+}
 async function pollMemberTurn({ member: b, job }) {
   if (job.driver !== 'session') return result(b.id, job.request, true)
   const sid = job.sid
@@ -1844,64 +1897,91 @@ async function pollMemberTurn({ member: b, job }) {
     const info = await kettu.call('sessions.get', sid)
     requireInput(info?.id === sid, 'invalid_data')
     if (info.archived || info.state === 'closed') throw problem('no_session')
-    if (info.state === 'failed' || info.attention === 'error') throw problem('failed')
-    if (info.state === 'awaiting_permission' || info.state === 'auth_required' ||
-        info.attention === 'permission' || info.waiting > 0) return { status:'waiting_user', sid }
-    if (job.queued) {
-      const item = await queuedTurn(job)
-      if (item) return {status:item.paused ? 'paused' : 'queued', sid}
+    const queued = job.delivery === 'queued' || job.queued
+    if (queued) {
+      const queue = await kettu.call('sessions.queue', {id:sid})
+      if (queuedTurn(queue, job)) return {status:queue.paused ? 'paused' : 'queued', sid}
     }
-    if (info.state === 'running' || info.state === 'starting') return { status:'running', sid }
-    requireInput(info.state === 'ready', 'invalid_data')
-    const outcome = info.lastTurn?.outcome
-    const marker = sessionMarker(job)
-    let before
-    do {
-      const page = await readTurns(sid, 5, before)
-      // ready can briefly describe the previous turn just after sessions.send.
-      if (page.total === job.turnBaseline && job.turnBaseline > 0) return {status:'running', sid}
-      requireInput(page.total >= job.turnBaseline, 'invalid_data')
-      if (['failed','limit','refusal','cancelled'].includes(outcome)) {
+    const waiting = info.state === 'awaiting_permission' || info.state === 'auth_required' ||
+      info.attention === 'permission' || info.waiting > 0
+    const busy = info.state === 'running' || info.state === 'starting'
+    const failed = info.state === 'failed' || info.attention === 'error'
+    const {turn, latest, shared} = await findMemberTurn(job)
+    if (!turn) {
+      if (shared && !busy && !waiting) throw problem('unverified_reply')
+      if (job.held && !info.lastTurn && !failed) return {status:'waiting_user', sid}
+      if (!queued && job.delivery !== 'steered' && !shared) {
+        if (waiting) return {status:'waiting_user', sid}
+        if (busy) return {status:'running', sid}
+      }
+      // An idle session can briefly show the old turn. Bound only this
+      // ambiguity, even when the group allows unlimited execution time.
+      const verifySince = job.verifySince ?? now()
+      if (now() - verifySince >= TURN_SYNC_MS) throw problem('unknown_submit')
+      return {status:queued ? 'queued' : 'running', sid, verifySince}
+    }
+    if (latest) {
+      if (failed) throw problem('failed')
+      if (waiting) return {status:'waiting_user', sid}
+      if (busy) return {status:'running', sid}
+      requireInput(info.state === 'ready', 'invalid_data')
+      const outcome = info.lastTurn?.outcome
+      if (['failed','error','limit','refusal','cancelled'].includes(outcome)) {
         throw problem(outcome === 'cancelled' ? 'cancelled' : 'failed')
       }
-      const turn = page.turns.find(t => t.number > job.turnBaseline &&
-        typeof t.user === 'string' && t.user.includes(marker))
-      if (turn) {
-        const text = cap(turn.assistant, 3100)
-        requireInput(text, 'empty')
-        const tools = sanitizeToolCalls(turn.tools)
-        const model = cap(info.model || job.resolvedModel, 160)
-        const cut = turn.assistant.trim().length > text.length
-        return { status:'delivered', sid, text:text + (cut ? '…' : ''), ...(cut && {cut}),
-          ...(tools.length && {tools}), ...(model && {model}),
-          resolvedCwd:safeWorkspacePath(info.projectPath ?? info.project) || job.resolvedCwd }
-      }
-      if (page.moreBefore == null || page.moreBefore <= job.turnBaseline + 1) break
-      requireInput(Number.isSafeInteger(page.moreBefore) && page.moreBefore < (before || page.total + 1), 'invalid_data')
-      before = page.moreBefore
-    } while (before)
-    if (job.held && !info.lastTurn) return { status:'waiting_user', sid }
-    if (info.lastTurn) throw problem('unknown_submit')
-    return {status:'running', sid}
+    }
+    const reply = await publicReply(job, turn, latest)
+    const text = cap(reply, 3100)
+    requireInput(text, 'empty')
+    const tools = sanitizeToolCalls(turn.tools).map(({name,status}) => ({name,status}))
+    const model = cap((latest && info.model) || job.resolvedModel, 160)
+    const cut = reply.trim().length > text.length
+    return { status:'delivered', sid, text:text + (cut ? '…' : ''), ...(cut && {cut}),
+      ...(tools.length && {tools}), ...(model && {model}),
+      resolvedCwd:(latest && safeWorkspacePath(info.projectPath ?? info.project)) || job.resolvedCwd }
   } catch (err) {
     if (!err.problem && !isPermissionDeniedError(err) && /timeout|temporar|busy|offline|network/i.test(err.message)) return {status:'retry'}
     throw sessionError(err)
   }
 }
-async function stopMemberTurn(job) {
-  // Escalation can point the Review button at a different session. Never
-  // stop that session in place of the work that reached its deadline.
+// A stop clears the whole queue. Check ownership again at the moment of
+// cancellation, independently of the last activity event or delivery receipt.
+async function stopTarget(r, job, id) {
+  if (job.driver !== 'session') {
+    const bot = member(r,job.tag)
+    if (bot?.host !== SELF || !job.request) return
+    const work = await result(bot.id,job.request,true)
+    if (work.workSid !== id || !['running','waiting_user'].includes(work.status)) return
+  } else {
+    if (!Number.isSafeInteger(job.turnBaseline) || job.turnBaseline < 0 || !job.key) return
+    const queue = await kettu.call('sessions.queue', {id})
+    const item = queuedTurn(queue, job)
+    if (item?.id) return {item:item.id}
+    if (queue.items.length || job.delivery === 'steered') return
+    const info = await kettu.call('sessions.get', id)
+    if (info?.id !== id || !['running','awaiting_permission'].includes(info.state) || info.lastTurn) return
+    const page = await readTurns(id, 1)
+    const turn = page.turns[0]
+    if (turn?.number !== page.total || !ownsTurn(job, turn) ||
+        typeof turn.assistant !== 'string' || sharedTurn(turn.assistant)) return
+  }
+  const queue = await kettu.call('sessions.queue', {id})
+  if (!queue.items.length) return {id}
+}
+async function stopMemberTurn(r) {
+  const job = r.active?.job
+  // An escalation may point the Review button at a different session.
   const id = job?.driver === 'session' ? job.sid : job?.workSid
   if (!id) return false
   try {
-    // Stopping a busy session would also interrupt whoever is ahead of us.
-    if (job.driver === 'session' && job.queued) {
-      const item = await queuedTurn(job)
-      if (!item?.id) return false
-      const res = await kettu.call('sessions.clearQueue', {id, items:[item.id]})
+    // A stalled ownership check must not issue a late stop after we move on.
+    const target = await withTimeout(stopTarget(r, job, id), 3000)
+    if (!target || r.active?.job !== job) return false
+    if (target.item) {
+      const res = await withTimeout(kettu.call('sessions.clearQueue', {id, items:[target.item]}), 3000)
       return res?.id === id && res.cleared === 1
     }
-    const res = await kettu.call('sessions.stop', { id })
+    const res = await withTimeout(kettu.call('sessions.stop', {id}), 3000)
     return res?.stopped === true && res.id === id
   } catch { return false }
 }
@@ -1980,9 +2060,10 @@ function received(r,data){
   if (data.status === 'retry') return
   if (b.host === SELF && data.sid) j.sid = data.sid
   if (b.host === SELF && Object.hasOwn(data,'workSid')) j.workSid = data.workSid
-  if (data.status === 'running') {
-    delete j.held
-    delete j.queued
+  if (j.driver === 'session') {
+    if (data.verifySince !== undefined) j.verifySince = data.verifySince
+    else delete j.verifySince
+    if (data.status === 'running') delete j.held
   }
   if(data.status!=='delivered') {
     if(data.status==='error')return failed(r, problem('remote'))
@@ -2086,7 +2167,7 @@ function work(r,b,submit) {
       earlyAnswer.delete(j)
       return
     }
-    const prev = r.note, previousSession = j.sid, previousWork = j.workSid
+    const prev = r.note, previousSession = j.sid, previousWork = j.workSid, previousCheck = j.verifySince
     a.phase = 'waiting'
     if (error && local) failed(r,error)
     else if (error) {
@@ -2106,7 +2187,7 @@ function work(r,b,submit) {
             j.held = true
             system(r, 'session_held', {tag:b.tag})
           }
-          if (value.status === 'queued') j.queued = true
+          j.delivery = value.delivery || 'started'
           if (value.modeChanged) system(r, 'session_mode', {tag:b.tag, mode:value.binding.mode || '?'})
         }
         if (value.degraded && !sessionDegradedNotified) {
@@ -2127,7 +2208,8 @@ function work(r,b,submit) {
       delete j.retrySubmit
       received(r,{status:value?.status || 'running'})
     } else if (local) received(r,value)
-    if (previousSession !== j.sid || previousWork !== j.workSid || r.note !== prev || r.active?.phase !== 'waiting') await commit()
+    if (previousSession !== j.sid || previousWork !== j.workSid || previousCheck !== j.verifySince ||
+        r.note !== prev || r.active?.phase !== 'waiting') await commit()
   })
 }
 async function advance(r){
@@ -2150,14 +2232,14 @@ async function advance(r){
     if (a.phase === 'sending') {
       const submitDeadline = deadlineMs === null ? a.since + SUBMIT_TIMEOUT_MS : Math.min(deadlineMs, a.since + SUBMIT_TIMEOUT_MS)
       if (now() <= submitDeadline) return
-      const stopped = await stopMemberTurn(j)
+      const stopped = await stopMemberTurn(r)
       if (byId(r.id)?.active !== a || a.job !== j) return
       if (limits.turnTimeoutMinutes === 0) failed(r, problem('timeout'))
       else failed(r, problem(stopped ? 'turn_deadline_exceeded' : 'turn_deadline_unconfirmed', { minutes: limits.turnTimeoutMinutes }))
       return commit()
     }
     if (deadlineMs === null || now() <= deadlineMs) return
-    const stopped = await stopMemberTurn(j)
+    const stopped = await stopMemberTurn(r)
     if (byId(r.id)?.active !== a || a.job !== j) return
     failed(r, problem(stopped ? 'turn_deadline_exceeded' : 'turn_deadline_unconfirmed', { minutes: limits.turnTimeoutMinutes }))
     return commit()
@@ -2184,6 +2266,8 @@ async function advance(r){
     if (b.host === SELF) {
       try { await refreshLocal() }
       catch (e) { failed(r,e); return commit() }
+      // A wake can advance a restored round before a page opens the catalog.
+      if (capabilities.canDriveSessions === null && sessionToolsAvailable) await refreshWorkspaceCatalog()
     }
     return work(r,b,true)
   }
@@ -2194,7 +2278,7 @@ async function advance(r){
       return commit()
     }
     if (deadlineMs !== null && now() > deadlineMs) {
-      const stopped = await stopMemberTurn(j)
+      const stopped = await stopMemberTurn(r)
       if (byId(r.id)?.active !== a || a.job !== j) return
       failed(r, problem(stopped ? 'turn_deadline_exceeded' : 'turn_deadline_unconfirmed', { minutes: limits.turnTimeoutMinutes }))
       return commit()
@@ -2443,10 +2527,14 @@ function messageInput(r, value) {
   if (!tags.length && r.replyMode === 'mention') return {text,tags,mode:'silent'}
   return { text, tags }
 }
-function cancel(r, e, why){
+async function cancel(r, e, why){
   if(r.active||r.pending.length){
-    if (r.active?.job?.sid) stopMemberTurn(r.active.job).catch(() => {})
+    const unconfirmed = r.active?.job?.sid && !(await stopMemberTurn(r))
     end(r,why);r.pending=[]
+    if (unconfirmed && e === 'stopped') {
+      system(r,'stop_unconfirmed')
+      return
+    }
     system(r,e,{},why+' 已提交的任务可能仍会运行，迟到的回复不会入群。')
   }
 }
@@ -2503,10 +2591,10 @@ function inviteMember(r,key,role) {
   r.people.push({...b,tag,role:cap(role,140)||b.role})
   system(r, 'joined', {tag, host:b.host, label:b.label})
 }
-function removeMember(r,key) {
+async function removeMember(r,key) {
   const b=r.people.find(x=>x.key===key)
   requireInput(b,'missing_member')
-  cancel(r,'members_changed','成员已变更，停止本轮。')
+  await cancel(r,'members_changed','成员已变更，停止本轮。')
   r.people=r.people.filter(x=>x.key!==key)
   system(r, 'removed', {tag:b.tag})
   if (r.lead === key) {
@@ -2571,7 +2659,7 @@ async function post(r, m, done) {
   if (!r.active) return begin(r)
 }
 async function removeRoom(r) {
-  if (r.active?.job?.sid) stopMemberTurn(r.active.job).catch(() => {})
+  if (r.active?.job?.sid) await stopMemberTurn(r)
   const previous = db.rooms, selected = db.selected
   db.rooms = db.rooms.filter(room => room !== r)
   if (selected === r.id) db.selected = db.rooms[0]?.id ?? null
@@ -2588,10 +2676,10 @@ async function removeRoom(r) {
   }
 }
 // A change to one group. The caller saves it and answers whoever asked.
-function change(r, m, options = {}) {
+async function change(r, m, options = {}) {
   if (m.type === 'clear') {
     requireInput(m.confirmed === true, 'confirm_required')
-    if (r.active?.job?.sid) stopMemberTurn(r.active.job).catch(() => {})
+    if (r.active?.job?.sid) await stopMemberTurn(r)
     end(r)
     r.pending = []
     for (const b of r.people) delete b.sessionBinding
@@ -2675,7 +2763,7 @@ function change(r, m, options = {}) {
   }else if(m.type==='invite'){
     inviteMember(r,m.key,m.role)
   }else if(m.type==='remove'){
-    removeMember(r,m.key)
+    await removeMember(r,m.key)
   }else if(m.type==='authorize'){
     const b=r.people.find(x=>x.key===m.key)
     requireInput(b,'missing_member')
@@ -2697,7 +2785,7 @@ function change(r, m, options = {}) {
     r.memoryAt = now()
   }else if(m.type==='stop'){
     requireInput(r.active?.token===m.token || !r.active,'stale_round')
-    cancel(r,'stopped','群主已停止后续发言。')
+    await cancel(r,'stopped','群主已停止后续发言。')
   }else return false
   return true
 }
@@ -2797,7 +2885,7 @@ async function ui({view,message:m,frame}){
       sendPeer(m.host,{op:'state',denied:true}).catch(() => {})
     }
   }else {
-    changeResult = change(r,m)
+    changeResult = await change(r,m)
     if (!changeResult) return
   }
   await commit({done:m.type, ...(changeResult?.notice && {notice:changeResult.notice})})
@@ -3167,11 +3255,11 @@ kettu.on('view.action', ({view, action, params, values, row, locale}) => nativeR
     if (view === 'compose' && action === 'send') return await nativePost(r,values,locale)
     if (view === 'history' && action.startsWith('stop-')) {
       requireInput(r.active && action === 'stop-'+r.active.token,'stale_round')
-      cancel(r,'stopped','群主已停止后续发言。')
+      await cancel(r,'stopped','群主已停止后续发言。')
     } else if (view === 'members' && action === 'remove') {
       const b = r.people.find(bot => nativeKeys.get(bot.key) === row && row)
       requireInput(b,'missing_member')
-      removeMember(r,b.key)
+      await removeMember(r,b.key)
     } else if (view === 'invite' && action === 'add') {
       await discover(false)
       const b = available().find(bot => nativeKeys.get(bot.key) === row && row)

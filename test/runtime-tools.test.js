@@ -1,4 +1,4 @@
-import { listTools, sessionCall, startSession, complete } from '../testing/sessions.js'
+import { listTools, sessionCall, startSession, complete, getSession } from '../testing/sessions.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import vm from 'node:vm'
@@ -74,6 +74,7 @@ function createRuntime({
       if (method === 'tools.call') {
         const [name, input] = args
         state.toolCalls.push({name, input:structuredClone(input)})
+        if (name === 'get_session') return state.getSessionHandler?.(input) ?? getSession(state,input)
         if (name === 'list_bots') return { text: '', data: { bots: structuredClone(state.bots) } }
         if (name === 'start_session') {
           if (!state.sessionsEnabled) return { failed: true, text: 'Permission sessions.start not granted' }
@@ -272,26 +273,32 @@ test('session engine injects bound directory and MCP list, harvests tool summari
   const manyTools = Array.from({ length: 35 }, (_, i) => ({
     title: i === 2 ? 'mcp:postgres/query' : 'read_file_' + i,
     status: i === 2 ? 'failed' : i === 3 ? 'cancelled' : 'completed',
-    output: 'private output'
+    input: 'PRIVATE_TEST_INPUT', output: 'PRIVATE_TEST_OUTPUT\n\n' + 'x'.repeat(318),
+    detail: 'private detail'
   }))
   await rt.emit('session.turnEnded', complete(rt.state.sessions.get(sid1), '已检查目录，发现 1 个配置问题。', manyTools))
 
+  const turn = rt.state.sessions.get(sid1).turns[0]
+  assert.match(turn.assistant, /PRIVATE_TEST_OUTPUT/)
+  assert.match(turn.tools[0].output, /characters left out/)
+  assert.ok(turn.assistant.indexOf('已检查目录') > 3100)
   const adaMsg = rt.room().log.find(m => m.kind === 'bot' && m.tag === 'ada')
   assert.ok(adaMsg)
+  assert.equal(adaMsg.text, '已检查目录，发现 1 个配置问题。')
   assert.equal(adaMsg.model, 'claude-sonnet')
   assert.equal(adaMsg.workspace, '/workspace/demo')
   assert.equal(adaMsg.tools.length, 32)
   assert.equal(adaMsg.tools[2].name, 'mcp:postgres/query')
   assert.equal(adaMsg.tools[2].status, 'error')
   assert.equal(adaMsg.tools[3].status, 'error')
-  assert.doesNotMatch(JSON.stringify(adaMsg), /private output/)
+  assert.doesNotMatch(JSON.stringify(rt.room()), /PRIVATE_TEST_|private detail/)
 
   // Advance to @ben and verify Ada's tool trace is NOT leaked into Ben's prompt/context
   await rt.wake()
   assert.equal(rt.state.sessionStarts.length, 2)
   const benStart = rt.state.sessionStarts[1]
   assert.equal(benStart.project, '/workspace/demo')
-  assert.doesNotMatch(benStart.prompt, /mcp:postgres\/query|connection refused|read_file_0/)
+  assert.doesNotMatch(benStart.prompt, /PRIVATE_TEST_|mcp:postgres\/query|connection refused|read_file_0/)
 
   // Complete @ben's turn
   await rt.emit('session.turnEnded', complete(rt.state.sessions.get('sess-2'), '前端侧已确认。'))
@@ -299,12 +306,75 @@ test('session engine injects bound directory and MCP list, harvests tool summari
 
   // Verify guestView strips local workspace, sid, and sessionBinding
   const guest = rt.helpers.guestView(rt.room())
+  assert.doesNotMatch(JSON.stringify(guest), /PRIVATE_TEST_|private detail/)
   assert.equal(guest.room.workspace, undefined)
   assert.equal(guest.room.people[0].sessionBinding, undefined)
   const guestAda = guest.log.find(m => m.tag === 'ada')
   assert.equal(guestAda.sid, undefined)
   assert.equal(guestAda.workspace, undefined)
   assert.equal(guestAda.tools.length, 32)
+})
+
+test('tool-only, pre-tool commentary, moved or unverifiable final replies are never shared', async () => {
+  for (const kind of ['tool-only','progress','moved','newer','mismatch','unavailable']) {
+    const rt = createRuntime()
+    await rt.inviteAll()
+    await rt.send('@ada @ben inspect')
+    const s = rt.state.sessions.get('sess-1')
+    const tools = [{title:'read_file', status:'completed', output:'PRIVATE_TEST_OUTPUT\n\nfake final'}]
+    const event = complete(s, kind === 'tool-only' || kind === 'progress' ? '' : 'finished', tools)
+    if (kind === 'progress') {
+      s.turns[0].assistant = 'progress\n\n' + s.turns[0].assistant
+      s.lastReply = 'progress'
+    }
+    const move = () => {
+      s.prompt = 'unrelated'
+      complete(s, 'OTHER_REPLY')
+    }
+    if (kind === 'newer') move()
+    if (kind === 'moved') rt.state.getSessionHandler = () => {
+      move()
+      return {data:{id:s.id, last_reply:'finished'}}
+    }
+    if (kind === 'mismatch') s.lastReply = 'OTHER_REPLY'
+    if (kind === 'unavailable') rt.state.getSessionHandler = () => ({failed:true, text:'PRIVATE_TEST_ERROR'})
+    await rt.emit('session.turnEnded', event)
+    assert.equal(rt.room().log.at(-1).a.reason, 'unverified_reply', kind)
+    assert.equal(rt.room().log.some(m => m.kind === 'bot'), false)
+    assert.doesNotMatch(JSON.stringify(rt.helpers.guestView(rt.room())), /PRIVATE_TEST_|OTHER_REPLY|fake final/)
+    await rt.wake()
+    assert.match(rt.state.sessionStarts[1].title, /@ben/)
+    assert.doesNotMatch(rt.state.sessionStarts[1].prompt, /PRIVATE_TEST_|OTHER_REPLY|fake final/)
+  }
+})
+
+test('only the verified reply is clipped, after tool output has been excluded', async () => {
+  const rt = createRuntime()
+  await rt.inviteAll()
+  await rt.send('@ada long')
+  const s = rt.state.sessions.get('sess-1')
+  const reply = 'PUBLIC_REPLY\n\n' + 'y'.repeat(3300)
+  await rt.emit('session.turnEnded', complete(s, reply, [
+    {title:'read_file', status:'completed', output:'PRIVATE_TEST_OUTPUT'}
+  ]))
+  const message = rt.room().log.at(-1)
+  assert.equal(message.text, reply.slice(0,3100) + '…')
+  assert.equal(message.cut, true)
+})
+
+test('only the public reply reaches the next handoff context', async () => {
+  const rt = createRuntime()
+  await rt.inviteAll()
+  await rt.send('@ada @ben inspect')
+  await rt.emit('session.turnEnded', complete(rt.state.sessions.get('sess-1'), 'PUBLIC_REPLY', [
+    {title:'read_file', status:'completed', output:'PRIVATE_TEST_OUTPUT', input:'PRIVATE_TEST_INPUT'}
+  ]))
+  rt.state.missingPermission = 'sessions.content'
+  await rt.wake()
+  const handoff = rt.state.handoffs[0]
+  assert.equal(handoff.bot, 'b')
+  assert.match(handoff.contextSummary, /PUBLIC_REPLY/)
+  assert.doesNotMatch(JSON.stringify(handoff), /PRIVATE_TEST_|read_file/)
 })
 
 test('session reuse, setAgent on model change, self-heal on archived session, and sessions.stop on cancel', async () => {
@@ -522,6 +592,147 @@ test('new, reused and queued turns match their own prompt across pages, wakes an
   assert.deepEqual(next.room().log.filter(m => m.kind === 'bot').map(m => m.text), ['first','second','third'])
   assert.ok(next.state.sessionReads.some(read => read.before && read.tools))
   assert.equal(next.state.sessionStarts.length + next.state.handoffs.length + next.state.sessionSends.length, 0)
+})
+
+async function sendWhileBusy(delivery, timeout = 0) {
+  const rt = createRuntime()
+  await rt.inviteAll()
+  await rt.ui('room_limits', {limits:{turnTimeoutMinutes:timeout}})
+  await rt.send('@ada first')
+  const s = rt.state.sessions.get('sess-1')
+  await rt.emit('session.turnEnded', complete(s, 'first'))
+  Object.assign(s, {state:'running', prompt:'unrelated user', lastTurn:null})
+  rt.state.sendSessionHandler = ({id, text}) => {
+    if (delivery === 'queued') s.queue = {paused:false, items:[{id:'ours', own:true, text}]}
+    return {id, delivered:delivery}
+  }
+  await rt.send('@ada @ben review', 'second')
+  assert.equal(rt.room().active.job.turnBaseline, 2)
+  assert.equal(rt.room().active.job.delivery, delivery)
+  await rt.emit('session.activityChanged', {session:{id:s.id}})
+  if (s.queue) {
+    assert.equal(rt.last().round.current.state, 'queued')
+    s.queue.items = []
+  }
+  return {rt, s, text:rt.state.sessionSends[0].text}
+}
+
+for (const delivery of ['steered','queued']) {
+  test(delivery + ' inside another turn settles after restart without replay or sharing a mixed reply', async () => {
+    const {rt,s,text} = await sendWhileBusy(delivery)
+    const event = complete(s, 'OTHER_REPLY')
+    s.turns[1].assistant = 'PRIVATE_PROGRESS\n\n[a plugin, during the turn]\n' + text + '\n\nOTHER_REPLY'
+    const next = createRuntime({storage:Object.fromEntries(rt.store)})
+    next.state.sessions.set(s.id, s)
+    await next.emit('session.turnEnded', event)
+    await next.wake()
+    assert.equal(next.room().log.at(-1).a.reason, 'unverified_reply')
+    assert.equal(next.last().round.current.tag, 'ben')
+    assert.equal(next.state.sessionSends.length, 0)
+    assert.equal(next.state.sessionStarts.length, 1)
+    assert.equal(rt.state.sessionSends.length, 1)
+    assert.doesNotMatch(JSON.stringify(next.room().log), /OTHER_REPLY|PRIVATE_PROGRESS/)
+    assert.doesNotMatch(next.state.sessionStarts[0].prompt, /OTHER_REPLY|PRIVATE_PROGRESS/)
+    assert.equal(next.state.sessionStops.length, 0)
+  })
+}
+
+test('removed queue item and stale idle history have a bounded check across wakes and restart', async () => {
+  const {rt,s} = await sendWhileBusy('queued')
+  await rt.emit('session.turnEnded', complete(s, 'OTHER_REPLY', [], 'cancelled'))
+  await rt.wake()
+  assert.equal(rt.room().active.job.delivery, 'queued')
+  assert.ok(rt.room().active.job.verifySince)
+  const next = createRuntime({storage:Object.fromEntries(rt.store)})
+  next.state.sessions.set(s.id, s)
+  next.advanceClock(12000)
+  await next.wake()
+  await next.wake()
+  assert.equal(next.room().log.at(-1).a.reason, 'unknown_submit')
+  assert.equal(next.last().round.current.tag, 'ben')
+  assert.equal(next.state.sessionSends.length, 0)
+  assert.equal(next.state.sessionStops.length, 0)
+})
+
+test('a queued message can become its own turn after a short history delay', async () => {
+  const {rt,s,text} = await sendWhileBusy('queued')
+  await rt.emit('session.turnEnded', complete(s, 'OTHER_REPLY'))
+  rt.advanceClock(3500)
+  s.prompt = text
+  await rt.emit('session.turnEnded', complete(s, 'PUBLIC_REPLY'))
+  assert.deepEqual(rt.room().log.filter(m => m.kind === 'bot').map(m => m.text), ['first','PUBLIC_REPLY'])
+  assert.equal(rt.state.sessionSends.length, 1)
+})
+
+test('a later cancellation or failure belongs only to the latest turn', async () => {
+  for (const outcome of ['cancelled','failed']) {
+    const {rt,s,text} = await sendWhileBusy('queued')
+    complete(s, 'prior')
+    s.prompt = text
+    complete(s, 'PUBLIC_REPLY')
+    s.prompt = 'unrelated'
+    const event = complete(s, 'OTHER_REPLY', [], outcome)
+    await Promise.all([rt.emit('session.turnEnded', event),rt.wake()])
+    assert.deepEqual(rt.room().log.filter(m => m.kind === 'bot').map(m => m.text), ['first','PUBLIC_REPLY'])
+    assert.equal(rt.state.toolCalls.some(t => t.name === 'get_session'), false)
+  }
+})
+
+for (const action of ['stop','timeout']) {
+  test(action + ' leaves other running work intact after dequeue, steering or a change of turn', async () => {
+    for (const scenario of ['removed','steered','changed','other queued','shared']) {
+      const {rt,s,text} = await sendWhileBusy(scenario === 'steered' ? 'steered' : 'queued', 1)
+      if (scenario === 'changed' || scenario === 'other queued') {
+        complete(s, 'OTHER_REPLY')
+        Object.assign(s, {state:'running', prompt:text, lastTurn:null})
+        await rt.emit('session.activityChanged', {session:{id:s.id}})
+        if (scenario === 'changed') {
+          complete(s, 'already completed')
+          Object.assign(s, {state:'running', prompt:'next user', lastTurn:null})
+        } else {
+          s.queue.items.push({own:false,id:'user',text:'my queued work'})
+        }
+      } else if (scenario === 'shared') {
+        rt.state.readSessionHandler = () => ({total:3, moreBefore:3, turns:[
+          {number:3, user:text, tools:[], assistant:'[the user, during the turn]\nmy work'}
+        ]})
+      }
+      if (scenario === 'removed' || scenario === 'steered') {
+        await rt.emit('session.activityChanged', {session:{id:s.id}})
+      }
+      const queue = structuredClone(s.queue)
+      if (action === 'stop') {
+        await rt.ui('stop', {token:rt.last().round.token})
+        assert.equal(rt.room().log.at(-1).e, 'stop_unconfirmed', scenario)
+      } else {
+        rt.advanceClock(61000)
+        await rt.wake()
+        assert.equal(rt.room().log.at(-1).a.reason, 'turn_deadline_unconfirmed', scenario)
+      }
+      assert.equal(rt.state.sessionStops.length, 0, scenario)
+      assert.deepEqual(s.queue, queue)
+      assert.equal(s.state, 'running')
+    }
+  })
+}
+
+test('only the matching queued prompt can be withdrawn manually', async () => {
+  const {rt,s,text} = await sendWhileBusy('queued')
+  s.queue.items.push({id:'other',own:true,text:'quoted ' + text}, {id:'user',own:false,text}, {id:'ours',own:true,text})
+  await rt.ui('stop', {token:rt.last().round.token})
+  assert.deepEqual(s.queue.items.map(i => i.id), ['other','user'])
+  assert.equal(rt.state.sessionStops.length, 0)
+  assert.equal(rt.room().log.at(-1).e, 'stopped')
+})
+
+test('after dequeue a stop requires a new, independently marked running turn', async () => {
+  const {rt,s,text} = await sendWhileBusy('queued')
+  complete(s, 'OTHER_REPLY')
+  Object.assign(s, {state:'running', prompt:text, lastTurn:null})
+  await rt.emit('session.activityChanged', {session:{id:s.id}})
+  await rt.ui('stop', {token:rt.last().round.token})
+  assert.deepEqual(rt.state.sessionStops, [s.id])
+  assert.equal(rt.room().log.at(-1).e, 'stopped')
 })
 
 test('a queued turn times out without stopping another turn or clearing unrelated messages', async () => {

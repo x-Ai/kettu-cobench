@@ -1,4 +1,4 @@
-import { listTools, sessionCall, startSession, complete } from '../testing/sessions.js'
+import { listTools, sessionCall, startSession, complete, getSession } from '../testing/sessions.js'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -90,6 +90,7 @@ function createIntegratedRuntime(opts = {}) {
       if (method === 'tools.call') {
         const [name, input] = args
         toolCalls.push({ name, input: structuredClone(input) })
+        if (name === 'get_session') return getSession(state,input)
         if (name === 'list_bots') return { text: '', data: { bots: structuredClone(state.bots) } }
         if (name === 'start_session') {
           if (!state.sessionsEnabled) return { failed: true, text: 'Permission sessions.start not granted' }

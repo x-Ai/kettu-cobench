@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { historyTurn } from '../testing/sessions.js'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { loadPluginFromSource } from '../testing/sdk.js'
@@ -353,13 +354,13 @@ for (const locale of ['zh-CN','en-US']) {
 
 const reasons = [
   'failed','expired','cancelled','approval_timeout','timeout','turn_deadline_exceeded','turn_deadline_unconfirmed',
-  'left','empty','remote','unknown_submit',
+  'left','empty','remote','unknown_submit','unverified_reply',
   'unavailable','missing_request','wrong_request','invalid_data','invalid_roster','invalid_page','raw'
 ]
 const events = [
   ['joined',{tag:'ada',host:'local',label:'本机'}], ['removed',{tag:'ada'}],
   ['picked',{mode:'model',tags:['ada','ben']}], ['picked',{mode:'keyword',tags:['cy']}],
-  ['no_match'], ['stopped'], ['members_changed'], ['help_disabled'], ['not_forwarded'],
+  ['no_match'], ['stopped'], ['stop_unconfirmed'], ['members_changed'], ['help_disabled'], ['not_forwarded'],
   ['round_limit_reached',{maxRounds:3}], ['message_limit_reached',{maxMessages:10}], ['route_timeout'],
   ['lead_unavailable',{tag:'ada',reason:'offline'}], ['lead_cleared',{tag:'ada',mode:'mention'}],
   ...reasons.map(reason => ['unfinished',{tag:'ada', reason, minutes:10, detail:'Original tool error'}])
@@ -1014,14 +1015,18 @@ test('official harness injects the workspace, providers and settings into a new 
 test('official SDK reads only the matching new turn on start and reuse', async () => {
   const session = {id:'official', project:'/scratch', agent:'codex', mode:'read-only', state:'ready'}
   const turns = []
-  const add = (text, assistant) => turns.push({
-    number:turns.length + 1, user:text, assistant, agent:'codex',
-    tools:[{id:'t', title:'check', status:'failed', kind:'execute', input:null, output:'', inputChars:0, outputChars:0}]
-  })
+  let lastReply
+  const add = (text, reply) => {
+    lastReply = reply
+    turns.push(historyTurn(turns.length + 1, 'codex', text, reply, [
+      {title:'check', status:'failed', output:'PRIVATE_TEST_OUTPUT'}
+    ]))
+  }
   const w = world({
     sessionsEnabled:true, sessions:[session], turns:{official:turns},
     toolsCall({name,input}) {
       if (name === 'list_bots') return {data:{bots}}
+      if (name === 'get_session') return {data:{id:input.id, last_reply:lastReply}}
       if (name === 'start_session') {
         add(input.prompt, 'first')
         return {data:{id:session.id, agent:'codex', project:'/scratch', mode:{id:'read-only', name:'Read only'}}}

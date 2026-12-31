@@ -75,6 +75,7 @@ function createHarness(opts = {}) {
         remoteSent.push(structuredClone(args[0]))
         return
       }
+      if (method === 'sessions.queue') return {paused:false, items:state.queue || []}
       if (method === 'sessions.stop') {
         stoppedSessions.push(args[0].id)
         if (state.stopError) throw state.stopError
@@ -486,4 +487,20 @@ test('timeout stops the handoff work and leaves its separate approval session al
   await h.wake()
   assert.deepEqual(h.stoppedSessions, ['work'])
   assert.equal(h.room().log.at(-1).a.reason, 'turn_deadline_exceeded')
+})
+
+test('a stale work link or another queued message prevents a handoff stop', async () => {
+  for (const changed of ['done','reassigned','queued']) {
+    const h = createHarness()
+    await h.invite(1)
+    h.state.sessionId = 'work'
+    await h.send('@ada work')
+    await h.wake()
+    if (changed === 'done') h.state.status = 'delivered'
+    if (changed === 'reassigned') h.state.sessionId = 'new-work'
+    if (changed === 'queued') h.state.queue = [{id:'other',own:false,text:'other work'}]
+    await h.ui('stop', {token:h.last().round.token})
+    assert.deepEqual(h.stoppedSessions, [])
+    assert.equal(h.room().log.at(-1).e, 'stop_unconfirmed')
+  }
 })
