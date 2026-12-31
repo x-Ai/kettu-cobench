@@ -34,14 +34,31 @@ Multi-Bot project collaboration workbench for [Kettu](https://www.kettu.sh) — 
 
 | Permission | Purpose |
 | :--------- | :------ |
-| `bots.manage` | List Bots (`list_bots`), hand off read-only tasks (`handoff_to_bot`), and read results (`read_bot_work`). Never edits global Bot profiles. |
+| `bots.manage` | List Bots (`list_bots`), hand off local tasks and read-only shared tasks (`handoff_to_bot`), and read results (`read_bot_work`). Never edits global Bot profiles. |
 | `remote.hosts`, `remote.stream` | List paired hosts and sync shared members, jobs, replies, group lists, messages, and actions. |
 | `models.ask` | Pick matching members by role via Kettu's lightweight model when unmentioned. |
 | `background` | Advance rounds, poll replies, renew remote job TTLs, and clean up expired tickets. |
 | `tools` | Register `group_help` so authorized Bots can ask group teammates from personal chats. |
 | `workspace.read`, `projects.paths`, `projects.add` | Read projects, agents, and MCP lists; resolve project paths; register a directory as a Kettu project. |
 | `providers.read` | Read enabled providers and model catalogs for per-member model selection. |
-| `sessions.summary`, `sessions.start`, `sessions.control`, `sessions.content` | Run/reuse local sessions in the bound directory, switch models/agents, read replies and tool summaries, and stop turns. Falls back to `handoff_to_bot` if denied. |
+| `sessions.summary`, `sessions.start`, `sessions.control`, `sessions.content` | Run/reuse local sessions in the bound directory, switch models/agents, read replies and tool summaries, and stop turns. If session access is unavailable before submission, CoBench can use `handoff_to_bot`. A submitted task is never replayed to recover a missing reply. |
+
+## Session behavior and upgrades
+
+- A local session with no assigned directory uses a scratch folder. A missing directory can trigger one scratch retry after an explicit rejection. Access denials never trigger that retry. The host determines the effective permission mode. Review held messages and permission requests in Kettu.
+- Pauses, quota waits and approvals count toward the configured turn timeout. Set it to 0 for unlimited waiting. A timeout without a confirmed stop can leave work running.
+- CoBench adds a turn identifier to local session prompts. Keep it when sending a held message. Finish pending turns before upgrading or rolling back. If a previous version left a submission without a verifiable turn, check the session before sending again. Existing group data requires no conversion.
+
+## Development tests
+
+Use Node.js 22 or later from the repository root. The first run for each release fetches the official [Kettu test harness](https://github.com/KettuAI/Kettu/tree/v0.2.3/packages/plugin-api) and tool table from GitHub. `testing/sdk.js` pins each commit and checks Git blob IDs before loading the cache under `node_modules/.cobench/`. This is a test-only dependency.
+
+```sh
+npm test
+KETTU_VERSION=v0.1.108 npm test
+```
+
+The default is v0.2.3. These tests simulate session and paired-host behavior. Check real permissions, upgrades and paired devices in Kettu before release.
 
 ## Acknowledgements
 

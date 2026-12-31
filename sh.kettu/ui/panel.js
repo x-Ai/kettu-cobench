@@ -53,8 +53,11 @@ function member(ui, drafts, b, current) {
           ...(wsChanged && {workspace:edit.workspace}),
           ...(modelChanged && {agent:edit.agent.trim() || null, model:edit.model.trim() || null, effort:edit.effort || null})
         }
+    const submitted = { ...edit }
     ops.run(place, [cmd], 'saved', () => {
-      if (drafts.members.get(b.key) === edit) drafts.members.delete(b.key)
+      if (drafts.members.get(b.key) !== edit) return
+      const unchanged = ['role','workspace','agent','model','effort'].every(key => edit[key] === submitted[key])
+      if (unchanged) drafts.members.delete(b.key)
     })
   }
   function authorize() {

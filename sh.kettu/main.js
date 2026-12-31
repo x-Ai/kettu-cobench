@@ -143,7 +143,7 @@ const messages = {
   leadPrompt: ['发消息；输入 @ 点名成员，不点名则交给默认接单成员 @{tag}','Message the group. Type @ to mention, or it goes to the default assignee @{tag}'],
   message: ['消息', 'Message'],
   placeholder: ['发消息；输入 @ 点名成员，不点名则自动选择', 'Message the group. Type @ to mention, or let the group pick'],
-  quota: ['成员：{tags}。发给 Bot 会使用模型额度。', 'Members: {tags}. Sending to Bots uses model quota.'],
+  compose_quota: ['成员：{tags}。发给 Bot 会使用模型额度。', 'Members: {tags}. Sending to Bots uses model quota.'],
   send: ['发送', 'Send'],
   sent: ['已发送', 'Sent'],
   reopen: ['操作不可用。请重新打开发消息表单。', 'This action is unavailable. Reopen the message form.'],
@@ -164,6 +164,8 @@ const messages = {
   next: ['准备下一位成员发言', 'Preparing the next reply'],
   sending: ['正在邀请 {tag}', 'Inviting {tag}'],
   working: ['{tag} 正在回复', '{tag} is replying'],
+  paused: ['{tag} 已暂停', '{tag} is paused'],
+  quota: ['{tag} 正在等待额度恢复（{time}）', '{tag} is waiting for quota until {time}'],
   queued: ['{tag} 排队中', '{tag} is queued'],
   approval: ['{tag} 等你确认', '{tag} needs you'],
   host: ['{tag} 等电脑上线', '{tag} is waiting for the computer'],
@@ -205,6 +207,11 @@ const messages = {
   left: ['成员已被移出', 'The member left the group'],
   empty: ['没有可显示的回复', 'The reply was empty'],
   remote: ['对方未共享此成员、任务异常或已过期。', 'Sharing is off, or the remote task failed or expired.'],
+  reselect_bot: ['无法确认本机成员的身份，请重新选择成员。', 'Cannot verify the local Bot. Select the member again.'],
+  session_permission: ['会话权限不足，请检查 Kettu 中的插件权限。', 'Check the plugin’s session permissions in Kettu.'],
+  session_mode_unknown: ['无法确认会话权限模式，未发送消息。', 'Could not verify the session permission mode. No message was sent.'],
+  session_mode: ['@{tag} 的会话实际使用 {mode} 权限模式。', '@{tag} is using the {mode} permission mode.'],
+  session_held: ['@{tag} 的首条消息已暂挂，请打开会话检查设置并手动发送。', 'Open the session for @{tag} to review the settings and send the held message.'],
   unknown_submit: ['上次提交结果不明，未自动重发。', 'The last submission could not be verified. It was not sent again.'],
   unavailable: ['成员已暂停、私密或不可用', 'The Bot is paused, private or unavailable'],
   missing_request: ['任务编号缺失，请检查 Kettu 工作记录', 'Missing task ID. Check the work log in Kettu.'],
@@ -677,13 +684,16 @@ async function addProjectAndCreateRoom(input = {}) {
     }
     throw e
   }
-  const status = res?.status || (res?.declined ? 'declined' : res?.expired ? 'expired' : 'added')
-  if (status === 'declined') throw problem('project_add_declined')
-  if (status === 'expired') throw problem('project_add_expired')
+  if (res?.outcome === 'declined') throw problem('project_add_declined')
+  if (res?.outcome === 'expired') throw problem('project_add_expired')
+  requireInput(['added','already_registered'].includes(res?.outcome) &&
+    res.added === (res.outcome === 'added'), 'invalid_data')
+  const matched = normalizeProjectBinding({
+    projectKey:res.project?.projectKey, projectName:res.project?.projectName,
+    name:res.project?.name, path:res.project?.path
+  })
+  requireInput(matched?.path && cap(res.project?.projectKey, 160), 'missing_project')
   await refreshWorkspaceCatalog()
-  const matched = (res?.project && normalizeProjectBinding(res.project)) ||
-    workspaceProjects.find(p => (res?.projectKey && p.key === res.projectKey) || p.path === path) ||
-    normalizeProjectBinding({ key: res?.projectKey || path, name: res?.projectName || input.title, path })
   const { room, created } = await openOrCreateProjectRoom(matched, {
     title: input.title, keys: input.keys || [],
     ...(input.executionMode !== undefined && { executionMode: input.executionMode }),
@@ -783,7 +793,7 @@ async function tool(name,args) {
     return JSON.parse(raw)
   }
   if (v.failed || !v.data) {
-    if (v.text || (name === 'read_bot_work' && v.failed)) throw Error(v.text || 'Read failed')
+    if (v.text || (name === 'read_bot_work' && v.failed)) throw Object.assign(Error(v.text || 'Read failed'), {toolRejected:v.failed === true})
     throw problem('invalid_data')
   }
   return v.data
@@ -859,14 +869,30 @@ function card(b,host,label) {
   return {key:idOf(host,b.id),id:b.id,host,label,handle:b.handle.toLowerCase(),
     avatar:portableAvatar(b.avatar),name:cap(b.name,48)||b.handle,role:cap(host===SELF?b.description:b.role,140)}
 }
-async function readLocal(){
-  const {bots}=await tool('list_bots',{})
+// Recheck both schemas on every roster refresh, including inbound shared jobs.
+// Older Kettu rejects host, and read_bot_work never takes it.
+let handoffSchema, sessionToolsAvailable = false
+function localInput(schema, input) {
+  requireInput(schema?.type === 'object', 'reselect_bot')
+  return Object.hasOwn(schema.properties || {}, 'host') ? {...input, host:SELF} : input
+}
+async function localBots() {
+  const {tools} = await kettu.call('tools.list')
+  const schema = name => tools?.find(t => t.name === name)?.inputSchema
+  handoffSchema = schema('handoff_to_bot')
+  sessionToolsAvailable = !!schema('start_session') &&
+    ['sessions.content','sessions.control'].every(permission => tools.some(t => t.permission === permission))
+  const {bots} = await tool('list_bots', localInput(schema('list_bots'), {}))
   if(!Array.isArray(bots))throw problem('invalid_roster')
+  return bots.filter(b => b && b.hostId == null)
+}
+async function readLocal(){
+  const bots = await localBots()
   botDefaults.clear()
   for (const b of bots) {
     if (!b || !cap(b.id, 160)) continue
     botDefaults.set(b.id, {
-      agent: cap(b.agent, 80) || null,
+      agent: cap(b.agentId, 80) || cap(b.agent, 80) || null,
       model: cap(b.model, 160) || null,
       effort: EFFORTS.includes(b.effort) ? b.effort : null
     })
@@ -880,7 +906,9 @@ function syncNames(cards) {
     const card = byKey.get(b.key)
     if (!card) continue
     b.name = card.name
-    if (card.avatar !== undefined) b.avatar = card.avatar
+    // viewRoom overlays live local avatars. Retain the saved fallback if
+    // this Bot leaves the roster, even when a peer has the same id.
+    if (b.host !== SELF && card.avatar !== undefined) b.avatar = card.avatar
   }
 }
 async function refreshLocal(){
@@ -1010,7 +1038,9 @@ function viewRound(r) {
   }
   return {
     token: a.token, route, selecting: a.phase === 'routing',
-    current: a.job ? { tag: a.job.tag, state, since: a.since, ...(a.job.sid && {sid:a.job.sid}) } : null,
+    current: a.job ? { tag: a.job.tag, state, since: a.since, ...(a.job.sid && {sid:a.job.sid}),
+      ...(a.job.continuesAt && {continuesAt:a.job.continuesAt}),
+      ...(a.job.resolvedModel && {model:a.job.resolvedModel}) } : null,
     queue: a.queue.map(j => j.tag), done: a.done || [], failed: a.failed || [],
     waiting: r.pending.length
   }
@@ -1027,6 +1057,7 @@ function groupSummary(r) {
   return {
     id: r.id, title: r.title, avatar:roomAvatar(r.avatar), unread:unread(r), n: r.people.length, live: !!r.active,
     projectName: r.project?.name || '',
+    ...(current && {currentState:current.state}),
     needs: current?.state === 'needs', current: current?.tag || null,
     last: m && { tag: m.tag, kind: m.kind, text: m.text, at: m.at }
   }
@@ -1083,6 +1114,7 @@ function farSummary(from, g) {
   return {
     id:idOf(from,g.id), rid:g.id, host:from, title:str(g.title,32), avatar:plain(roomAvatar(g.avatar)),
     projectName:str(g.projectName,80),
+    ...(g.currentState && {currentState:str(g.currentState,20)}),
     unread:nat(g.unread), n:nat(g.n), live:g.live === true, needs:g.needs === true, current:str(g.current,40) || null,
     last:m && typeof m === 'object' ? {tag:str(m.tag,40), kind:str(m.kind,10), text:str(m.text,240), at:nat(m.at)} : null
   }
@@ -1110,9 +1142,9 @@ function sanitizeToolCalls(raw) {
   for (const item of raw) {
     if (out.length >= MAX_TOOLS_PER_TURN) break
     if (!item || typeof item !== 'object') continue
-    const name = cap(item.name || item.tool || item.toolName || item.id, 80)
+    const name = cap(item.title || item.name || item.tool || item.toolName || item.id, 80)
     if (!name) continue
-    const status = item.status === 'error' || item.failed === true || item.isError === true || item.error ? 'error' : 'ok'
+    const status = ['error','failed','cancelled'].includes(item.status) || item.failed === true || item.isError === true || item.error ? 'error' : 'ok'
     const entry = { name, status }
     if (Number.isFinite(item.durationMs) && item.durationMs >= 0) entry.durationMs = Math.round(item.durationMs)
     const detail = cap(typeof item.detail === 'string' ? item.detail : typeof item.error === 'string' ? item.error : typeof item.summary === 'string' ? item.summary : '', 120)
@@ -1168,7 +1200,8 @@ function farRoundOf(v) {
   const c = v.current
   return {
     token:str(v.token,40), route:{mode:str(v.route.mode,20), tags:strs(v.route.tags)}, selecting:v.selecting === true,
-    current:c && typeof c.tag === 'string' ? {tag:clip(c.tag,40), state:str(c.state,20), since:nat(c.since)} : null,
+    current:c && typeof c.tag === 'string' ? {tag:clip(c.tag,40), state:str(c.state,20), since:nat(c.since),
+      ...(validResumeTime(c.continuesAt) && {continuesAt:c.continuesAt})} : null,
     queue:strs(v.queue), done:strs(v.done), failed:strs(v.failed), waiting:nat(v.waiting)
   }
 }
@@ -1352,7 +1385,10 @@ function guestGroups() {
 }
 function guestView(r) {
   const {log, project, workspace, effectiveWorkspace, ...room} = viewRoom(r), round = viewRound(r)
-  if (round?.current) delete round.current.sid
+  if (round?.current) {
+    delete round.current.sid
+    delete round.current.model
+  }
   room.avatar = plain(room.avatar)
   room.projectName = project?.name || ''
   room.hasProject = !!project
@@ -1488,7 +1524,7 @@ async function publish(extra = {}, frame) {
     recentProjects: recentProjects.filter(p => !findRoomByProject(p)),
     models: modelCatalog,
     mcpServers,
-    capabilities: {...capabilities},
+    capabilities: {...capabilities, canDriveSessions:capabilities.canDriveSessions && sessionToolsAvailable},
     defaults: {executionMode: defaultExecutionMode, limits: defaultLimits()},
     warning, ...extra
   }
@@ -1596,15 +1632,15 @@ function isPermissionDeniedError(err) {
 }
 function isMissingSessionError(err) {
   const msg = String(err?.message || err || '').toLowerCase()
-  return /not found|missing session|archived|does not exist|no such session|unknown session|session_not_found/.test(msg)
+  return /^no session |session.*(?:not found|archived|does not exist)|missing session|no such session|unknown session|session_not_found/.test(msg)
 }
 function isWorkspaceBoundaryError(err) {
   const msg = String(err?.message || err || '').toLowerCase()
-  return /out of bounds|outside.*workspace|outside.*root|boundary|sandbox|eacces|eperm|access denied|path.*not allowed|directory.*denied/.test(msg)
+  return /out of bounds|outside.*workspace|outside.*root|boundary|sandbox|eacces|eperm|access denied|path.*not allowed|directory.*denied|permission denied|refused|forbidden/.test(msg)
 }
 function isWorkspaceMissingError(err) {
   const msg = String(err?.message || err || '').toLowerCase()
-  return /enoent|no such file|directory.*not found|path.*not found|invalid project|project.*not found|does not exist/.test(msg)
+  return /enoent|no such file|(?:directory|path|project).*(?:not found|does not exist)/.test(msg)
 }
 function isInvalidModelError(err) {
   const msg = String(err?.message || err || '').toLowerCase()
@@ -1651,228 +1687,222 @@ function promptFor(r,a,b,j,resolvedWs){
 }
 async function startWork(bot,body,mode = 'read-only'){
   if(!bot)throw problem('unavailable')
-  const x=await tool('handoff_to_bot',{bot:bot.id,title:'群聊 · 公开发言',mode,text:body.text,contextSummary:body.contextSummary})
+  const x=await tool('handoff_to_bot', localInput(handoffSchema, {
+    bot:bot.id,title:'群聊 · 公开发言',mode,text:body.text,contextSummary:body.contextSummary
+  }))
   if(!x.requestId)throw problem('missing_request')
   return x.requestId
 }
-function extractSessionTools(res, afterSeq = 0) {
-  const direct = res?.tools || res?.toolCalls
-  if (Array.isArray(direct) && direct.length) return sanitizeToolCalls(direct)
-  const msgs = Array.isArray(res?.messages) ? res.messages : Array.isArray(res?.turns) ? res.turns : []
-  const collected = []
-  for (let i = Math.max(0, afterSeq); i < msgs.length; i++) {
-    const m = msgs[i]
-    if (!m || typeof m !== 'object') continue
-    if (Array.isArray(m.tools)) collected.push(...m.tools)
-    if (Array.isArray(m.toolCalls)) collected.push(...m.toolCalls)
-    if (m.role === 'tool' || m.kind === 'tool') {
-      collected.push({
-        name: m.name || m.tool || m.toolName || 'tool',
-        status: m.status === 'error' || m.isError || m.failed || m.error ? 'error' : 'ok',
-        durationMs: m.durationMs,
-        detail: typeof m.error === 'string' ? m.error : typeof m.summary === 'string' ? m.summary : ''
-      })
-    }
+// A tool result uses {id,name} choices. sessions.get and setAgent use plain ids.
+// Keep requested settings separate so a scratch path or a narrowed mode does not
+// cause a new session or a wider permission request on every message.
+function sessionBinding(sid, info, requested) {
+  const choice = value => cap(value?.id ?? value, 160) || null
+  return {
+    sid, requested, updatedAt: now(),
+    cwd: safeWorkspacePath(info.projectPath ?? info.project) || requested.cwd,
+    agent: choice(info.agent), model: choice(info.model), effort: choice(info.effort),
+    mode: choice(info.mode)
   }
-  return sanitizeToolCalls(collected)
 }
-function extractSessionThinking(res, afterSeq = 0) {
-  const parts = []
-  for (const raw of [res?.thinking, res?.reasoning]) {
-    if (typeof raw === 'string' && raw.trim()) parts.push(raw.trim())
-  }
-  const msgs = Array.isArray(res?.messages) ? res.messages : Array.isArray(res?.turns) ? res.turns : []
-  for (let i = Math.max(0, afterSeq); i < msgs.length; i++) {
-    const m = msgs[i]
-    if (!m || typeof m !== 'object') continue
-    if (typeof m.thinking === 'string' && m.thinking.trim()) parts.push(m.thinking.trim())
-    if (typeof m.reasoning === 'string' && m.reasoning.trim()) parts.push(m.reasoning.trim())
-    if (Array.isArray(m.content)) {
-      for (const block of m.content) {
-        if (!block || typeof block !== 'object') continue
-        if (['thinking', 'reasoning'].includes(block.type)) {
-          const text = typeof block.thinking === 'string' ? block.thinking : typeof block.text === 'string' ? block.text : ''
-          if (text.trim()) parts.push(text.trim())
-        }
-      }
-    }
-  }
-  const joined = parts.join('\n\n').trim()
-  return joined ? clip(joined, 1600) : ''
+function checkSessionMode(mode) {
+  // Both 'default' and 'read-only' are asking-tier aliases on ranked agents.
+  requireInput(['default','ask','read-only','plan','dontAsk','normal','spec'].includes(mode), 'session_mode_unknown')
 }
-function pickSessionReply(res, afterSeq = 0) {
-  if (typeof res?.reply === 'string' && res.reply.trim()) return { text: res.reply, cut: !!res.reply_cut }
-  const msgs = Array.isArray(res?.messages) ? res.messages : Array.isArray(res?.turns) ? res.turns : []
-  for (let i = msgs.length - 1; i >= Math.max(0, afterSeq); i--) {
-    const m = msgs[i]
-    if (!m || m.role !== 'assistant') continue
-    const text = typeof m.content === 'string' ? m.content
-      : Array.isArray(m.content) ? m.content.map(p => typeof p === 'string' ? p : p?.text || '').join('')
-      : typeof m.text === 'string' ? m.text : ''
-    if (text.trim()) return { text, cut: !!m.cut }
-  }
-  return null
+async function readTurns(id, limit, before) {
+  const page = await kettu.call('sessions.read', { id, limit, tools: true, toolOutput: 0, ...(before && { before }) })
+  requireInput(Number.isSafeInteger(page?.total) && page.total >= 0 && Array.isArray(page.turns) &&
+    page.turns.every(t => Number.isSafeInteger(t?.number) && t.number > 0 && t.number <= page.total) &&
+    (!page.total || page.turns.length), 'invalid_data')
+  return page
+}
+function sessionError(err) {
+  if (err.problem) return err
+  if (isMissingSessionError(err)) return problem('no_session')
+  if (isPermissionDeniedError(err)) return problem('session_permission')
+  return problem('tool_failed', { detail: clip(err.message || String(err), 240) })
+}
+const sessionMarker = job => '[CoBench ' + job.key + ']'
+async function queuedTurn(job) {
+  const queue = await kettu.call('sessions.queue', {id:job.sid})
+  const marker = sessionMarker(job)
+  const item = queue.items.find(item => item.own && item.text?.includes(marker))
+  return item && {id:item.id, paused:queue.paused}
 }
 async function startMemberTurn({ room, member: b, job, body, resolvedWs, driver }) {
   const mode = executionModeToPermissionMode(room, true)
-  const modelConfig = resolveMemberModel(b)
-  const cwd = resolvedWs?.path || null
+  const { agent, model, effort } = resolveMemberModel(b)
+  const cwd = resolvedWs?.path || ''
   const bot = localBot(b.id)
-  if (!bot) throw problem('unavailable')
-  if (driver === 'session') {
-    const binding = b.sessionBinding
-    const title = clip('群聊 · ' + room.title + ' · @' + b.tag, 80)
-    const clearedOverride = binding && (
-      (binding.agent && !modelConfig.agent) ||
-      (binding.model && !modelConfig.model) ||
-      (binding.effort && !modelConfig.effort)
-    )
-    if (clearedOverride) b.sessionBinding = null
-    // 1. Reuse existing session when cwd matches and no model override was cleared.
-    if (binding?.sid && !clearedOverride && (binding.cwd || '') === (cwd || '')) {
-      try {
-        let baselineSeq = 0
-        try {
-          const snap = await kettu.call('sessions.read', { id: binding.sid, limit: 1 })
-          if (Number.isSafeInteger(snap?.seq)) baselineSeq = snap.seq
-          else if (Array.isArray(snap?.messages)) baselineSeq = snap.messages.length
-        } catch { /* Proceed without baseline if read summary is unavailable. */ }
-        if (binding.agent !== modelConfig.agent || binding.model !== modelConfig.model ||
-            binding.effort !== modelConfig.effort || binding.mode !== mode) {
-          await kettu.call('sessions.setAgent', {
-            id: binding.sid,
-            ...(modelConfig.agent && { agent: modelConfig.agent }),
-            ...(modelConfig.model && { model: modelConfig.model }),
-            ...(modelConfig.effort && { effort: modelConfig.effort }),
-            mode
-          })
-          Object.assign(binding, {
-            agent: modelConfig.agent, model: modelConfig.model, effort: modelConfig.effort,
-            mode, updatedAt: now()
-          })
-        }
-        await kettu.call('sessions.send', { id: binding.sid, text: body.text })
-        binding.updatedAt = now()
-        return { driver: 'session', sid: binding.sid, resolvedCwd: cwd, resolvedModel: modelConfig.model, baselineSeq }
-      } catch (err) {
-        if (isInvalidModelError(err)) throw problem('invalid_model', { model: modelConfig.model || '' })
-        if (isPermissionDeniedError(err)) {
-          capabilities.canDriveSessions = false
-          const requestId = await startWork(bot, body, mode)
-          return { driver: 'handoff', requestId, resolvedCwd: cwd, resolvedModel: modelConfig.model, degraded: true }
-        }
-        if (isMissingSessionError(err)) {
-          // Archived or deleted session: clear binding and fall through to start_session.
-          b.sessionBinding = null
-        } else {
-          throw problem('tool_failed', { detail: clip(err?.message || String(err), 240) })
-        }
-      }
-    }
-    // 2. Start a fresh session bound to cwd + modelConfig + mode.
-    const launch = async targetCwd => {
-      const args = {
-        title, mode, prompt: body.text,
-        ...(targetCwd && { project: targetCwd }),
-        ...(modelConfig.agent && { agent: modelConfig.agent }),
-        ...(modelConfig.model && { model: modelConfig.model }),
-        ...(modelConfig.effort && { effort: modelConfig.effort })
-      }
-      const res = await tool('start_session', args)
-      const sid = cap(res?.sessionId || res?.id || res?.session?.id, 200)
-      if (!sid) throw problem('missing_request')
-      b.sessionBinding = {
-        sid, cwd: targetCwd || '',
-        agent: modelConfig.agent, model: modelConfig.model, effort: modelConfig.effort,
-        mode, updatedAt: now()
-      }
-      return { driver: 'session', sid, resolvedCwd: targetCwd || null, resolvedModel: modelConfig.model, baselineSeq: 0 }
-    }
+  if (!bot) throw problem(botDefaults.has(b.id) ? 'unavailable' : 'reselect_bot')
+  const stillActive = () => requireInput(room.active?.job === job, 'cancelled')
+  const handoff = async degraded => {
+    stillActive()
+    return { driver: 'handoff', requestId: await startWork(bot, body, mode), degraded }
+  }
+  if (driver !== 'session') return handoff(false)
+  if (!sessionToolsAvailable) return handoff(true)
+
+  const requested = { cwd, agent, model, effort, mode }
+  const binding = b.sessionBinding
+  const previous = binding?.requested || binding
+  const fields = ['agent','model','effort']
+  const cleared = previous && fields.some(key => previous[key] && !requested[key])
+  // A busy session can queue the message behind other turns. Match our own
+  // prompt after the baseline, even across restarts and out-of-order events.
+  const prefix = sessionMarker(job) + '\n'
+  const submitted = (binding, turnBaseline, status, extra = {}) => ({
+    driver: 'session', sid: binding.sid, binding, turnBaseline, status,
+    resolvedCwd: binding.cwd || null, resolvedModel: binding.model,
+    ...extra
+  })
+  if (binding?.sid && !cleared && (previous.cwd || '') === cwd) {
+    const id = binding.sid
+    let info
     try {
-      return await launch(cwd)
+      info = await kettu.call('sessions.get', id)
+      requireInput(info?.id === id, 'invalid_data')
     } catch (err) {
-      if (err.problem) throw err
-      if (isPermissionDeniedError(err)) {
-        capabilities.canDriveSessions = false
-        const requestId = await startWork(bot, body, mode)
-        return { driver: 'handoff', requestId, resolvedCwd: cwd, resolvedModel: modelConfig.model, degraded: true }
-      }
-      if (isInvalidModelError(err)) throw problem('invalid_model', { model: modelConfig.model || '' })
-      if (cwd && isWorkspaceBoundaryError(err)) {
-        throw problem('workspace_out_of_bounds', { path: clip(cwd, 120) })
-      }
-      if (cwd && isWorkspaceMissingError(err)) {
-        // Missing directory: retry once in default directory with a clear fallback notice.
-        try {
-          const fallbackRes = await launch(null)
-          return { ...fallbackRes, workspaceFallback: cwd }
-        } catch (retryErr) {
-          if (retryErr.problem) throw retryErr
-          throw problem('workspace_denied', { path: clip(cwd, 120) })
+      // Only a missing session *before* sending is safe to replace.
+      if (!isMissingSessionError(err)) throw sessionError(err)
+    }
+    if (info && !info.archived && info.state !== 'closed') {
+      let baseline, effective
+      try {
+        const page = await readTurns(id, 1)
+        baseline = page.total
+        requireInput(!baseline || page.turns.at(-1)?.number === baseline, 'invalid_data')
+        const changed = fields.some(key => previous[key] !== requested[key] ||
+          (requested[key] && info[key] !== requested[key]))
+        if (changed || previous.mode !== mode || binding.mode !== info.mode) {
+          stillActive()
+          info = await kettu.call('sessions.setAgent', {
+            id, ...(agent && {agent}), ...(model && {model}), ...(effort && {effort}), mode
+          })
+          requireInput(info?.id === id, 'invalid_data')
         }
+        effective = sessionBinding(id, info, requested)
+        checkSessionMode(effective.mode)
+        requireInput(!binding.cwd || effective.cwd === binding.cwd, 'workspace_denied', {path:cwd})
+      } catch (err) {
+        if (isInvalidModelError(err)) throw problem('invalid_model', { model: model || '' })
+        throw sessionError(err)
       }
-      throw problem('tool_failed', { detail: clip(err?.message || String(err), 240) })
+      stillActive()
+      let receipt
+      try {
+        receipt = await kettu.call('sessions.send', { id, text: prefix + body.text })
+      } catch (err) {
+        if (isPermissionDeniedError(err)) throw problem('session_permission')
+        throw problem('unknown_submit')
+      }
+      requireInput(receipt?.id === id && ['sent','queued','steered','interrupted'].includes(receipt.delivered), 'unknown_submit')
+      return submitted(effective, baseline, receipt.delivered === 'queued' ? 'queued' : 'running', {
+        modeChanged: effective.mode !== mode && effective.mode !== binding.mode
+      })
     }
   }
-  const requestId = await startWork(bot, body, mode)
-  return { driver: 'handoff', requestId, resolvedCwd: cwd, resolvedModel: modelConfig.model }
+  const launch = async path => {
+    stillActive()
+    const prompt = path === cwd ? body.text : promptFor(room, room.active, b, job, {path:null}).text
+    const res = await tool('start_session', {
+      title: clip('群聊 · ' + room.title + ' · @' + b.tag, 80),
+      mode, prompt: prefix + prompt, project: path || null,
+      ...(agent && {agent}), ...(model && {model}), ...(effort && {effort})
+    })
+    const sid = cap(res.id || res.sessionId, 200)
+    requireInput(sid, 'missing_request')
+    const effective = sessionBinding(sid, res, { ...requested, cwd:path })
+    return submitted(effective, 0, res.held ? 'waiting_user' : 'running', {
+      held: res.held === true, modeChanged: !!res.mode_lowered || (!!effective.mode && effective.mode !== mode)
+    })
+  }
+  try {
+    return await launch(cwd)
+  } catch (err) {
+    if (err.problem) throw err
+    if (isInvalidModelError(err)) throw problem('invalid_model', { model: model || '' })
+    if (cwd && isWorkspaceBoundaryError(err)) throw problem('workspace_out_of_bounds', {path:clip(cwd,120)})
+    // A refused project or a transport error is never a reason to resubmit.
+    if (err.toolRejected && /sessions\.start/i.test(err.message) && isPermissionDeniedError(err)) {
+      capabilities.canDriveSessions = false
+      return handoff(true)
+    }
+    if (cwd && isPermissionDeniedError(err)) throw problem('workspace_denied', {path:clip(cwd,120)})
+    if (err.toolRejected && cwd && isWorkspaceMissingError(err)) {
+      return { ...await launch(''), workspaceFallback: cwd }
+    }
+    throw sessionError(err)
+  }
 }
 async function pollMemberTurn({ member: b, job }) {
   if (job.driver !== 'session') return result(b.id, job.request, true)
-  let res
+  const sid = job.sid
+  // A pre-upgrade seq was not a turn number. Do not replay or guess its answer.
+  requireInput(Number.isSafeInteger(job.turnBaseline) && job.turnBaseline >= 0, 'unknown_submit')
   try {
-    res = await kettu.call('sessions.read', {
-      id: job.sid,
-      ...(Number.isSafeInteger(job.turnBaselineSeq) && { afterSeq: job.turnBaselineSeq }),
-      reply_limit: 3100
-    })
+    const info = await kettu.call('sessions.get', sid)
+    requireInput(info?.id === sid, 'invalid_data')
+    if (info.archived || info.state === 'closed') throw problem('no_session')
+    if (info.state === 'failed' || info.attention === 'error') throw problem('failed')
+    if (info.state === 'awaiting_permission' || info.state === 'auth_required' ||
+        info.attention === 'permission' || info.waiting > 0) return { status:'waiting_user', sid }
+    if (job.queued) {
+      const item = await queuedTurn(job)
+      if (item) return {status:item.paused ? 'paused' : 'queued', sid}
+    }
+    if (info.state === 'running' || info.state === 'starting') return { status:'running', sid }
+    requireInput(info.state === 'ready', 'invalid_data')
+    const outcome = info.lastTurn?.outcome
+    const marker = sessionMarker(job)
+    let before
+    do {
+      const page = await readTurns(sid, 5, before)
+      // ready can briefly describe the previous turn just after sessions.send.
+      if (page.total === job.turnBaseline && job.turnBaseline > 0) return {status:'running', sid}
+      requireInput(page.total >= job.turnBaseline, 'invalid_data')
+      if (['failed','limit','refusal','cancelled'].includes(outcome)) {
+        throw problem(outcome === 'cancelled' ? 'cancelled' : 'failed')
+      }
+      const turn = page.turns.find(t => t.number > job.turnBaseline &&
+        typeof t.user === 'string' && t.user.includes(marker))
+      if (turn) {
+        const text = cap(turn.assistant, 3100)
+        requireInput(text, 'empty')
+        const tools = sanitizeToolCalls(turn.tools)
+        const model = cap(info.model || job.resolvedModel, 160)
+        const cut = turn.assistant.trim().length > text.length
+        return { status:'delivered', sid, text:text + (cut ? '…' : ''), ...(cut && {cut}),
+          ...(tools.length && {tools}), ...(model && {model}),
+          resolvedCwd:safeWorkspacePath(info.projectPath ?? info.project) || job.resolvedCwd }
+      }
+      if (page.moreBefore == null || page.moreBefore <= job.turnBaseline + 1) break
+      requireInput(Number.isSafeInteger(page.moreBefore) && page.moreBefore < (before || page.total + 1), 'invalid_data')
+      before = page.moreBefore
+    } while (before)
+    if (job.held && !info.lastTurn) return { status:'waiting_user', sid }
+    if (info.lastTurn) throw problem('unknown_submit')
+    return {status:'running', sid}
   } catch (err) {
-    if (err.problem) throw err
-    if (isMissingSessionError(err)) {
-      b.sessionBinding = null
-      throw problem('no_session')
-    }
-    return { status: 'retry' }
+    if (!err.problem && !isPermissionDeniedError(err) && /timeout|temporar|busy|offline|network/i.test(err.message)) return {status:'retry'}
+    throw sessionError(err)
   }
-  const rawStatus = String(res?.status || res?.state || 'running').toLowerCase()
-  const tools = extractSessionTools(res, job.turnBaselineSeq || 0)
-  const thinking = extractSessionThinking(res, job.turnBaselineSeq || 0)
-  const model = cap(res?.model || job.resolvedModel || '', 160) || undefined
-  if (['waiting_user','approval','needs_approval'].includes(rawStatus)) return { status: 'waiting_user', sid: job.sid }
-  if (rawStatus === 'waiting_host') return { status: 'waiting_host', sid: job.sid }
-  if (rawStatus === 'queued') return { status: 'queued', sid: job.sid }
-  if (['running','working','in_progress','active','streaming'].includes(rawStatus)) return { status: 'running', sid: job.sid }
-  if (['failed','error','expired','cancelled','approval_timeout'].includes(rawStatus)) {
-    const detail = cap(typeof res?.error === 'string' ? res.error : res?.error?.message || '', 240)
-    if (detail && isWorkspaceBoundaryError(detail)) {
-      throw problem('workspace_out_of_bounds', { path: clip(job.resolvedCwd || '', 120) })
-    }
-    if (detail) throw problem('tool_failed', { detail })
-    throw problem(rawStatus === 'error' ? 'failed' : rawStatus)
-  }
-  if (['delivered','idle','completed','done'].includes(rawStatus)) {
-    const picked = pickSessionReply(res, job.turnBaselineSeq || 0)
-    const errDetail = cap(typeof res?.error === 'string' ? res.error : res?.error?.message || '', 240)
-    if (!picked || !cap(picked.text, 3100)) {
-      if (errDetail) throw problem('tool_failed', { detail: errDetail })
-      throw problem('empty')
-    }
-    return {
-      status: 'delivered', sid: job.sid,
-      text: cap(picked.text, 3100) + (picked.cut ? '…' : ''),
-      ...(picked.cut && { cut: true }),
-      ...(tools.length && { tools }),
-      ...(thinking && { thinking }),
-      ...(model && { model })
-    }
-  }
-  return { status: 'running', sid: job.sid }
 }
 async function stopMemberTurn(job) {
-  if (!job?.sid) return false
+  // Escalation can point the Review button at a different session. Never
+  // stop that session in place of the work that reached its deadline.
+  const id = job?.driver === 'session' ? job.sid : job?.workSid
+  if (!id) return false
   try {
-    const res = await kettu.call('sessions.stop', { id: job.sid })
-    return res?.stopped !== false
+    // Stopping a busy session would also interrupt whoever is ahead of us.
+    if (job.driver === 'session' && job.queued) {
+      const item = await queuedTurn(job)
+      if (!item?.id) return false
+      const res = await kettu.call('sessions.clearQueue', {id, items:[item.id]})
+      return res?.id === id && res.cleared === 1
+    }
+    const res = await kettu.call('sessions.stop', { id })
+    return res?.stopped === true && res.id === id
   } catch { return false }
 }
 async function result(id,requestId,local = false){
@@ -1882,12 +1912,20 @@ async function result(id,requestId,local = false){
   } catch (error) {
     // Transport failures can be retried with the same request until the round deadline.
     if (error.problem) throw error
+    if (isPermissionDeniedError(error) || /invalid (?:argument|parameter)|not found/i.test(error.message)) throw error
     return {status:'retry'}
   }
   if(x.request?.id!==requestId || (x.request.botId && x.request.botId!==id))throw problem('wrong_request')
   const status=x.request.status
   const session = status === 'waiting_user' ? x.request.escalatedSessionId || x.request.sessionId : x.request.sessionId
-  const link = local && typeof session === 'string' && session.length <= 200 && session.trim() ? {sid:session} : {}
+  const validId = id => typeof id === 'string' && id.length <= 200 && id.trim()
+  const link = local ? {
+    ...(validId(session) && {sid:session}),
+    workSid:validId(x.request.sessionId) ? x.request.sessionId : null
+  } : {}
+  if (status === 'running' && validResumeTime(x.request.continuesAt)) {
+    return {status:'quota', continuesAt:x.request.continuesAt, ...link}
+  }
   if(status==='delivered') {
     if(!cap(x.reply,3100))throw problem('empty')
     return {status,...link,text:cap(x.reply,3100)+(x.reply_cut?'…':''),...(x.reply_cut && {cut:true})}
@@ -1932,16 +1970,32 @@ function failed(r, error) {
     end(r, eventText('zh', 'message_limit_reached', { maxMessages: limits.maxMessages }))
   } else { a.phase='next'; a.job=null; r.note='继续邀请其他成员' }
 }
+const validResumeTime = time => Number.isSafeInteger(time) && time > 0 && time <= 8640000000000000
+function resumeTime(time) {
+  return new Date(time).toISOString().slice(0,16).replace('T',' ') + ' UTC'
+}
 function received(r,data){
   const a=r.active,j=a.job,b=member(r,j.tag)
   if(!b)return failed(r, problem('left'))
   if (data.status === 'retry') return
   if (b.host === SELF && data.sid) j.sid = data.sid
+  if (b.host === SELF && Object.hasOwn(data,'workSid')) j.workSid = data.workSid
+  if (data.status === 'running') {
+    delete j.held
+    delete j.queued
+  }
   if(data.status!=='delivered') {
     if(data.status==='error')return failed(r, problem('remote'))
-    const states = {waiting_user:'needs', waiting_host:'host', queued:'queued'}
+    const states = {waiting_user:'needs', waiting_host:'host', queued:'queued', paused:'paused', quota:'quota'}
     a.state = Object.hasOwn(states, data.status) ? states[data.status] : 'working'
-    r.note='@'+b.tag+({waiting_user:' 正在等待你的确认',waiting_host:' 正在等待电脑上线',queued:' 正在排队'}[data.status]||' 正在输入…')
+    delete j.continuesAt
+    if (a.state === 'quota') {
+      if (!validResumeTime(data.continuesAt)) return failed(r, problem('invalid_data'))
+      j.continuesAt = data.continuesAt
+    }
+    r.note = t('zh', a.state === 'needs' ? 'approval' : a.state, {
+      tag:'@'+b.tag, time:j.continuesAt && resumeTime(j.continuesAt)
+    })
     return
   }
   const text=cap(data.text,3200)
@@ -1952,7 +2006,7 @@ function received(r,data){
   if (data.cut) message.cut = true
   if (typeof data.model === 'string' && data.model) message.model = clip(data.model, 160)
   else if (j.resolvedModel) message.model = clip(j.resolvedModel, 160)
-  if (b.host === SELF && j.resolvedCwd) message.workspace = clip(j.resolvedCwd, 1024)
+  if (b.host === SELF && (data.resolvedCwd || j.resolvedCwd)) message.workspace = clip(data.resolvedCwd || j.resolvedCwd, 1024)
   if (Array.isArray(data.tools)) {
     const tools = sanitizeToolCalls(data.tools)
     if (tools.length) message.tools = tools
@@ -2032,7 +2086,7 @@ function work(r,b,submit) {
       earlyAnswer.delete(j)
       return
     }
-    const prev = r.note, previousSession = j.sid
+    const prev = r.note, previousSession = j.sid, previousWork = j.workSid
     a.phase = 'waiting'
     if (error && local) failed(r,error)
     else if (error) {
@@ -2045,7 +2099,16 @@ function work(r,b,submit) {
         if (value.sid) j.sid = value.sid
         j.resolvedCwd = value.resolvedCwd ?? null
         j.resolvedModel = value.resolvedModel ?? null
-        if (Number.isSafeInteger(value.baselineSeq)) j.turnBaselineSeq = value.baselineSeq
+        if (value.binding) {
+          b.sessionBinding = value.binding
+          j.turnBaseline = value.turnBaseline
+          if (value.held) {
+            j.held = true
+            system(r, 'session_held', {tag:b.tag})
+          }
+          if (value.status === 'queued') j.queued = true
+          if (value.modeChanged) system(r, 'session_mode', {tag:b.tag, mode:value.binding.mode || '?'})
+        }
         if (value.degraded && !sessionDegradedNotified) {
           sessionDegradedNotified = true
           system(r, 'session_driver_degraded')
@@ -2062,9 +2125,9 @@ function work(r,b,submit) {
         j.request = value
       }
       delete j.retrySubmit
-      received(r,{status:'running'})
+      received(r,{status:value?.status || 'running'})
     } else if (local) received(r,value)
-    if (previousSession !== j.sid || r.note !== prev || r.active?.phase !== 'waiting') await commit()
+    if (previousSession !== j.sid || previousWork !== j.workSid || r.note !== prev || r.active?.phase !== 'waiting') await commit()
   })
 }
 async function advance(r){
@@ -2111,6 +2174,7 @@ async function advance(r){
     const b=member(r,j.tag)
     a.job=j
     if(!b){failed(r, problem('left', {}, '已不在群内'));return commit()}
+    if (!b.host || b.key !== idOf(b.host,b.id)) { failed(r, problem('reselect_bot')); return commit() }
     j.key=await uid();a.sent++;a.phase='sending';a.since=now()
     a.state = 'sending'
     r.note='正在邀请 @'+j.tag
@@ -2201,7 +2265,7 @@ async function tick(){
 }
 kettu.on('background.wake',()=>enqueue(tick))
 function handleSessionEvent(event) {
-  const sid = event?.sessionId || event?.id
+  const sid = event?.session?.id || event?.sessionId || event?.id
   if (!sid) return
   return enqueue(() => {
     const r = db.rooms.find(room => room.active?.phase === 'waiting' &&
@@ -2747,18 +2811,16 @@ kettu.on('settings.changed', ({ key, value }) => {
   }).catch(() => {})
 })
 kettu.on('slot.run', event => enqueue(async () => {
-  const slotId = event?.slot || event?.id
-  if (slotId !== 'project-group') return {}
+  if (event?.id !== 'project-group' || event.slot !== 'menu.item' || event.in !== 'project') return {}
+  const key = cap(event.project?.projectKey, 160)
+  requireInput(key, 'missing_project')
   await refreshWorkspaceCatalog()
-  const rawProject = event?.project || event
-  const key = cap(rawProject?.projectKey ?? rawProject?.key ?? rawProject?.id, 160)
-  const snapshot = key ? workspaceProjects.find(p => p.key === key) : null
+  const snapshot = workspaceProjects.find(p => p.key === key)
   const binding = normalizeProjectBinding({
-    ...(snapshot || {}),
-    ...(rawProject && typeof rawProject === 'object' ? rawProject : {}),
-    projectPath: rawProject?.projectPath ?? rawProject?.path ?? snapshot?.path ?? ''
+    projectKey:key, projectName:event.project.projectName || snapshot?.name,
+    projectPath:event.project.projectPath ?? snapshot?.path
   })
-  requireInput(binding, 'missing_project')
+  requireInput(binding?.path, 'missing_project')
   await openOrCreateProjectRoom(binding)
   await commit()
   return { open: { view: 'room' } }
@@ -2867,8 +2929,8 @@ function preview(text) {
 function statusTitle(round, locale) {
   if (round.selecting) return t(locale, 'picking')
   if (!round.current) return t(locale, 'next')
-  const {tag, state} = round.current
-  return t(locale, state === 'needs' ? 'approval' : state, {tag})
+  const {tag, state, continuesAt} = round.current
+  return t(locale, state === 'needs' ? 'approval' : state, {tag, time:continuesAt && resumeTime(continuesAt)})
 }
 function statusBadge(round, locale) {
   return round.current?.state === 'needs'
@@ -2957,7 +3019,7 @@ function groupRow(r, locale) {
 }
 function composeView(r, locale, to) {
   const disabled = !r.people.length
-  const limit = 300 - t(locale, 'quota', {tags:''}).length
+  const limit = 300 - t(locale, 'compose_quota', {tags:''}).length
   let tags = ''
   for (const b of r.people) {
     const next = (tags ? tags + ' ' : '') + '@' + b.tag
@@ -2967,7 +3029,7 @@ function composeView(r, locale, to) {
     }
     tags = next
   }
-  const description = disabled ? t(locale, 'no_members') : t(locale, 'quota', {tags})
+  const description = disabled ? t(locale, 'no_members') : t(locale, 'compose_quota', {tags})
   const lead = leadOf(r)
   const placeholder = lead ? t(locale,'leadPrompt',{tag:lead.tag}) :
     t(locale,r.replyMode === 'mention' ? 'mentionPrompt' : r.replyMode === 'all' ? 'allPrompt' : 'placeholder')
@@ -3132,8 +3194,7 @@ kettu.on('view.action', ({view, action, params, values, row, locale}) => nativeR
 const replies=new Map()
 async function callerBot(session){
   check(typeof session==='string'&&session,'只能在已加入群聊的 Bot 个人会话中使用。 Use a group member’s personal Bot chat.')
-  const {bots}=await tool('list_bots',{})
-  check(Array.isArray(bots),'无法读取 Bot 清单。 Cannot read the Bot list.')
+  const bots = await localBots()
   const matches=bots.filter(b=>b && !b.external&&!b.service&&!b.collab?.private&&!b.paused&&b.status!=='paused'&&
     (b.mainSessionId===session||b.chats?.some(c=>c.sessionId===session&&!c.archived&&['user','main'].includes(c.kind))))
   check(matches.length===1,'无法确认当前会话的 Bot 身份。群聊工作任务请在发言末行直接 @ 成员。 Bot identity unknown. In a task, mention a member on the last line.')

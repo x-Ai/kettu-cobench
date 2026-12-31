@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
-import { loadPluginFromSource } from '@kettuai/plugin-api/testing'
+import { loadPluginFromSource } from '../testing/sdk.js'
 
 import { bots, world } from '../testing/world.js'
 
@@ -994,4 +994,54 @@ test('a native double tap only posts once, but a deliberate repeat is allowed', 
   w.plugin.clock.now += 2100
   await post()
   assert.equal(count(), 2)
+})
+
+test('official harness injects the workspace, providers and settings into a new room', async () => {
+  const project = { projectKey:'repo', projectName:'Repo', projectPath:'/repo' }
+  const w = world({
+    workspace: { projects:[project], agents:[{id:'codex', name:'Codex', state:'ready'}] },
+    providers: [{id:'demo', name:'Demo', models:[]}],
+    settings: { defaultExecutionMode:'discuss', defaultTurnTimeoutMinutes:0, defaultMaxRounds:7 }
+  })
+  const page = await w.ui('open')
+  assert.deepEqual(page.projects, [{key:'repo', name:'Repo', path:'/repo'}])
+  assert.equal(page.models.agents[0].id, 'codex')
+  assert.equal(page.models.providers[0].id, 'demo')
+  assert.equal(page.room.executionMode, 'discuss')
+  assert.deepEqual(page.defaults.limits, {maxRounds:7, maxMessages:10, turnTimeoutMinutes:0})
+})
+
+test('official SDK reads only the matching new turn on start and reuse', async () => {
+  const session = {id:'official', project:'/scratch', agent:'codex', mode:'read-only', state:'ready'}
+  const turns = []
+  const add = (text, assistant) => turns.push({
+    number:turns.length + 1, user:text, assistant, agent:'codex',
+    tools:[{id:'t', title:'check', status:'failed', kind:'execute', input:null, output:'', inputChars:0, outputChars:0}]
+  })
+  const w = world({
+    sessionsEnabled:true, sessions:[session], turns:{official:turns},
+    toolsCall({name,input}) {
+      if (name === 'list_bots') return {data:{bots}}
+      if (name === 'start_session') {
+        add(input.prompt, 'first')
+        return {data:{id:session.id, agent:'codex', project:'/scratch', mode:{id:'read-only', name:'Read only'}}}
+      }
+      throw Error(name)
+    },
+    sessionsSend({id,text}) {
+      add(text, 'second')
+      return {id, delivered:'sent'}
+    }
+  })
+  await w.invite(1)
+  await w.send('@ada first')
+  await w.plugin.emit('session.turnEnded',{session, outcome:'end_turn'})
+  assert.equal(w.room().log.at(-1).text, 'first')
+  await w.send('@ada second','next')
+  await w.plugin.emit('session.activityChanged',{session})
+  await w.wake()
+  const replies = w.room().log.filter(m => m.kind === 'bot')
+  assert.deepEqual(replies.map(m => m.text), ['first','second'])
+  assert.deepEqual(replies[1].tools, [{name:'check',status:'error'}])
+  assert.equal(w.plugin.toolCalls.filter(t => t.name === 'start_session').length, 1)
 })

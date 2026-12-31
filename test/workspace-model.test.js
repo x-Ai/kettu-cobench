@@ -78,8 +78,9 @@ function createSandbox(opts = {}) {
         const name = path.split(/[\\/]/).filter(Boolean).pop() || 'project'
         const proj = { key: 'proj-' + addedProjects.length, name, path }
         if (!state.projects.some(p => p.path === path)) state.projects.push(proj)
-        return { status: 'added', project: proj }
+        return { outcome: 'added', added: true, project: { ...proj, projectKey: proj.key, projectName: name } }
       }
+      if (method === 'tools.list') return {tools:['list_bots','handoff_to_bot'].map(name => ({name, inputSchema:{type:'object'}}))}
       if (method === 'tools.call') {
         const [name, input] = args
         toolCalls.push({ name, input: structuredClone(input) })
@@ -174,7 +175,7 @@ test('plugin.json declares required permissions, events, project slot and settin
 test('bilingual dictionaries align and UI assets obey token/security rules', () => {
   const { testApi } = createSandbox()
   const fields = s => (s.match(/\{\w+\}/g) || []).sort()
-  const nativeOnly = new Set(['quota','sent','no_groups','create_hint','read','write','switch_group',
+  const nativeOnly = new Set(['compose_quota','sent','no_groups','create_hint','read','write','switch_group',
     'group','roster','full','replyTo','method','history','missing_message','none_available','eligible',
     'remove_confirm','target','automatic','stop_confirm','invite_hint','first_hint','next','queued','host','live','incomplete'])
 
@@ -348,7 +349,7 @@ test('Channel A: slot.run project-group idempotently creates and reopens project
   const s = createSandbox()
   await s.ui('open')
   const first = await s.emit('slot.run', {
-    slot: 'project-group',
+    slot: 'menu.item', id: 'project-group', in: 'project', locale: 'en',
     project: { projectKey: 'proj-alpha', projectName: 'Alpha', projectPath: '/Users/dev/alpha' }
   })
   assert.deepEqual(first, { open: { view: 'room' } })
@@ -361,7 +362,7 @@ test('Channel A: slot.run project-group idempotently creates and reopens project
   await s.ui('pick', { id: 'home' })
   assert.equal(s.last().room.id, 'home')
   await s.emit('slot.run', {
-    slot: 'project-group',
+    slot: 'menu.item', id: 'project-group', in: 'project', locale: 'en',
     project: { projectKey: 'proj-alpha', projectName: 'Alpha', projectPath: '/Users/dev/alpha' }
   })
   assert.equal(s.last().room.id, createdRoomId)
@@ -379,12 +380,12 @@ test('Channel B: add_project_and_create registers directory and handles declined
   assert.equal(created.room.project.path, '/Users/dev/gamma')
 
   // Declined preserves existing room and returns clear error
-  s.state.projectAddResult = { status: 'declined' }
+  s.state.projectAddResult = { outcome: 'declined', added: false, project: null }
   const declined = await s.ui('add_project_and_create', { path: '/Users/dev/delta' })
   assert.equal(declined.error.code, 'project_add_declined')
 
   // Expired returns clear error
-  s.state.projectAddResult = { status: 'expired' }
+  s.state.projectAddResult = { outcome: 'expired', added: false, project: null }
   const expired = await s.ui('add_project_and_create', { path: '/Users/dev/epsilon' })
   assert.equal(expired.error.code, 'project_add_expired')
 })
@@ -460,13 +461,14 @@ test('UI dialogs and panel keep backward-compatible command shapes and support n
     }
     ui.ops = operations(ui)
 
-    // Test create dialog without project/workspace emits exact legacy shape
+    // Even without a project the command includes the displayed mode and limits
     ui.dialog = { type: 'create', room: 'home', query: '', name: 'Team', selected: new Map([['["local","a"]', 'Ada']]) }
     const nodes = dialogContent(ui)
     const foot = nodes.find(n => n.attrs?.key === 'footer')
     const createBtn = foot.children.at(-1)
     createBtn.attrs.onclick()
-    assert.deepEqual(sent[0], { type: 'create', title: 'Team', keys: ['["local","a"]'], room: 'home' })
+    assert.deepEqual(sent[0], { type: 'create', title: 'Team', keys: ['["local","a"]'], room: 'home',
+      executionMode:'work', limits:{maxRounds:3, maxMessages:10, turnTimeoutMinutes:10} })
     ui.ops.receive({ done: 'create' })
 
     // Test panel renders member config and keeps role-only edit emitting {type:'role'}
@@ -513,4 +515,46 @@ test('micah pack Bot avatars follow Kettu descriptor without leaking file names 
   w.state.bots[0].avatar = micah('aria')
   const refreshed = await w.ui('open')
   assert.deepEqual(refreshed.room.people[0].avatar, { kind: 'pack', pack: 'micah', avatar: 'aria' })
+})
+
+test('only confirmed project results with a usable project can bind or change selection', async () => {
+  const s = createSandbox()
+  await s.ui('open')
+  await s.ui('create', {title:'Keep'})
+  const before = structuredClone(s.storage)
+  const project = {projectKey:'registered', projectName:'Gamma', name:'Gamma', path:'/repo/gamma'}
+  for (const result of [
+    {outcome:'declined', added:false, project:null},
+    {outcome:'expired', added:false, project:null},
+    {outcome:'unknown', project}, {status:'added', project}, {},
+    {outcome:'added', added:true, project:null},
+    {outcome:'added', added:false, project},
+    {outcome:'added', added:true, project:{...project, path:'relative'}}
+  ]) {
+    s.state.projectAddResult = result
+    const failed = await s.ui('add_project_and_create', {path:project.path})
+    assert.ok(failed.error)
+    assert.deepEqual(s.storage, before)
+    assert.equal(failed.room.title, 'Keep')
+    assert.equal(failed.groups.length, 2)
+  }
+  s.state.projectAddError = Error('Permission denied')
+  assert.equal((await s.ui('add_project_and_create', {path:project.path})).error.code, 'project_add_unavailable')
+  assert.deepEqual(s.storage, before)
+  s.state.projectAddError = null
+  s.state.projectAddResult = {outcome:'already_registered', added:false, project}
+  const opened = await s.ui('add_project_and_create', {path:project.path})
+  assert.equal(opened.room.project.key, 'registered')
+  assert.equal(opened.groups.length, 3)
+})
+
+test('a menu entry without a project context cannot be mistaken for a project key', async () => {
+  const s = createSandbox()
+  await s.ui('open')
+  const menu = {slot:'menu.item', id:'project-group', in:'project', locale:'en'}
+  assert.deepEqual(await s.emit('slot.run', {...menu, in:'session'}), {})
+  assert.deepEqual(await s.emit('slot.run', {...menu, id:'other'}), {})
+  await assert.rejects(s.emit('slot.run', menu), /项目/)
+  await assert.rejects(s.emit('slot.run', {...menu, project:{projectKey:'bad', projectPath:'../bad'}}), /项目/)
+  assert.equal(s.storage.size, 0)
 })

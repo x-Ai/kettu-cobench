@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { loadPluginFromSource } from '@kettuai/plugin-api/testing'
+import { loadPluginFromSource } from '../testing/sdk.js'
 import { messages } from '../sh.kettu/ui/i18n.js'
 import { recipients } from '../sh.kettu/ui/text.js'
 import { bots, fullGroup, pair, world } from '../testing/world.js'
@@ -265,7 +265,7 @@ test('native compose dispatches before returning', async () => {
 })
 
 test('a quote-heavy handoff keeps the question and final rule', async () => {
-  const w = world()
+  const w = world({settings:{defaultExecutionMode:'discuss'}})
   await fullGroup(w,'"')
   const question = '@all ' + '"'.repeat(1792) + 'END'
   await w.send(question)

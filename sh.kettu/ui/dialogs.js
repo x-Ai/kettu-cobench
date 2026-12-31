@@ -189,8 +189,8 @@ export function dialogContent(ui) {
     dialog.workspace ??= ''
     dialog.replyMode ??= 'auto'
     dialog.lead ??= ''
-    dialog.executionMode ??= data.room?.executionMode || 'work'
-    const baseLimits = data.room?.limits || { maxRounds: 3, maxMessages: 10, turnTimeoutMinutes: 10 }
+    dialog.executionMode ??= data.defaults?.executionMode || 'work'
+    const baseLimits = data.defaults?.limits || { maxRounds: 3, maxMessages: 10, turnTimeoutMinutes: 10 }
     dialog.limits ??= {
       maxRounds: String(baseLimits.maxRounds),
       maxMessages: String(baseLimits.maxMessages),
@@ -219,12 +219,12 @@ export function dialogContent(ui) {
         replyMode: dialog.replyMode,
         ...(dialog.replyMode === 'lead' && dialog.lead && { lead: dialog.lead })
       }),
-      ...(dialog.touched.executionMode && { executionMode: dialog.executionMode }),
-      ...(dialog.touched.limits && limitsValid && { limits: parsedLimits }),
+      executionMode: dialog.executionMode,
+      limits: parsedLimits,
       ...(dialog.memory.trim() && { memory: dialog.memory })
     })
     const create = () => {
-      if (!dialog.name.trim() || (dialog.touched.limits && !limitsValid) || leadMissing) return
+      if (!dialog.name.trim() || !limitsValid || leadMissing) return
       run({
         type:'create', title:dialog.name,
         ...(dialog.selected.size && {keys:[...dialog.selected.keys()]}),
@@ -234,7 +234,7 @@ export function dialogContent(ui) {
       },'',true)
     }
     const addProjectAndCreate = () => {
-      if ((dialog.touched.limits && !limitsValid) || leadMissing) return
+      if (!limitsValid || leadMissing) return
       run({
         type:'add_project_and_create',
         path:dialog.workspace,
@@ -245,7 +245,6 @@ export function dialogContent(ui) {
     }
     const editLimit = (field, value) => {
       dialog.limits = { ...dialog.limits, [field]: value }
-      dialog.touched.limits = true
       ui.draw()
     }
     const selectedEntries = [...dialog.selected.entries()]
@@ -302,7 +301,7 @@ export function dialogContent(ui) {
             box('seg-track',
               ['work','discuss'].map(mode => h('button',{
                 key:mode, type:'button', 'aria-pressed':String(dialog.executionMode === mode),
-                onclick:() => { dialog.executionMode = mode; dialog.touched.executionMode = true; ui.draw() }
+                onclick:() => { dialog.executionMode = mode; ui.draw() }
               },t(mode === 'work' ? 'execution_work' : 'execution_discuss'))))),
           h('p',{class:'note'},t('executionHint')),
           h('fieldset',{class:'limits-box',key:'newLimits'},
@@ -340,11 +339,11 @@ export function dialogContent(ui) {
       dialog.workspace.trim() && !dialog.projectKey && data.capabilities?.canAddProject !== false &&
         button('addProjectAndCreate','folder',addProjectAndCreate,'line',{
           ...ops.attrs('dialog','add_project_and_create'),
-          disabled:ops.attrs('dialog','add_project_and_create').disabled || (dialog.touched.limits && !limitsValid) || leadMissing
+          disabled:ops.attrs('dialog','add_project_and_create').disabled || !limitsValid || leadMissing
         }),
       cancel,
       button('createButton',null,create,'primary',{
-        ...ops.attrs('dialog'),disabled:ops.attrs('dialog').disabled || !dialog.name.trim() || (dialog.touched.limits && !limitsValid) || leadMissing
+        ...ops.attrs('dialog'),disabled:ops.attrs('dialog').disabled || !dialog.name.trim() || !limitsValid || leadMissing
       })
     ]
   } else if (type === 'clear' || type === 'delete') {

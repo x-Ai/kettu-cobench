@@ -267,3 +267,28 @@ for (const stage of ['read','avatar','expiry']) {
     assert.ok(!JSON.stringify(w.plugin.remoteSent).includes('withheld'))
   })
 }
+
+test('shared waits preserve quota time but never transfer a session id or accept revoked replies', async () => {
+  const {A, B, join, settle, share} = pair()
+  await join()
+  await A.send('@rex question')
+  await settle()
+  const request = {status:'paused', sessionId:'private'}
+  B.state.read = ({requestId:id, botId}) => ({data:{request:{id,botId,...request}, reply:'private reply'}})
+  await A.wake()
+  await settle()
+  assert.equal(A.last().round.current.state, 'paused')
+  Object.assign(request, {status:'running', continuesAt: B.plugin.clock.now + 3600000})
+  await A.wake()
+  await settle()
+  assert.equal(A.last().round.current.state, 'quota')
+  assert.equal(A.last().round.current.continuesAt, request.continuesAt)
+  assert.equal(A.last().round.current.sid, undefined)
+  await share(false)
+  request.status = 'delivered'
+  await A.wake()
+  await settle()
+  assert.equal(A.room().log.at(-1).a.reason, 'remote')
+  assert.equal(B.state.handoffs.length, 1)
+  assert.equal(A.room().log.some(m => m.text === 'private reply'), false)
+})

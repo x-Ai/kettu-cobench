@@ -1,3 +1,4 @@
+import { listTools, sessionCall, startSession, complete } from '../testing/sessions.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import vm from 'node:vm'
@@ -7,13 +8,11 @@ import { messages as uiMessages } from '../sh.kettu/ui/i18n.js'
 const manifest = JSON.parse(readFileSync('plugin.json', 'utf8'))
 const mainSource = readFileSync('sh.kettu/main.js', 'utf8')
 
-// Lightweight QuickJS-compatible host harness for running sh.kettu/main.js directly
-// under node --test without external package dependencies.
 function createRuntime({
   storage = {},
   bots = [
-    { id: 'a', handle: 'ada', name: 'Ada', description: 'backend', agent: 'claude', model: 'claude-sonnet' },
-    { id: 'b', handle: 'ben', name: 'Ben', description: 'frontend', agent: 'codex', model: 'gpt-5' }
+    { id: 'a', handle: 'ada', name: 'Ada', description: 'backend', agentId: 'claude', model: 'claude-sonnet' },
+    { id: 'b', handle: 'ben', name: 'Ben', description: 'frontend', agentId: 'codex', model: 'gpt-5' }
   ],
   projects = [{ projectKey: 'proj-1', projectName: 'Demo', projectPath: '/workspace/demo' }],
   mcpServers = [
@@ -38,6 +37,7 @@ function createRuntime({
     settings: { ...settings },
     sessionsEnabled,
     handoffs: [],
+    toolCalls: [],
     handoffStatus: 'running',
     handoffReply: '',
     sessionStarts: [],
@@ -69,53 +69,17 @@ function createRuntime({
       if (method === 'settings.get') return state.settings[args[0]]
       if (method === 'workspace.projects') return structuredClone(state.projects)
       if (method === 'workspace.mcpServers') return structuredClone(state.mcpServers)
-      if (method === 'sessions.list') {
-        if (!state.sessionsEnabled) throw Error('Permission sessions.summary not granted')
-        return [...state.sessions.values()]
-      }
-      if (method === 'sessions.setAgent') {
-        if (!state.sessionsEnabled) throw Error('Permission sessions.control not granted')
-        state.sessionSetAgents.push(structuredClone(args[0]))
-        if (state.setAgentHandler) return state.setAgentHandler(args[0])
-        const s = state.sessions.get(args[0].id)
-        if (!s) throw Error('Session not found')
-        Object.assign(s, args[0])
-        return { ok: true }
-      }
-      if (method === 'sessions.send') {
-        if (!state.sessionsEnabled) throw Error('Permission sessions.control not granted')
-        state.sessionSends.push(structuredClone(args[0]))
-        if (state.sendSessionHandler) return state.sendSessionHandler(args[0])
-        const s = state.sessions.get(args[0].id)
-        if (!s) throw Error('Session not found')
-        s.prompts.push(args[0].text)
-        s.status = 'running'
-        return { ok: true }
-      }
-      if (method === 'sessions.read') {
-        if (!state.sessionsEnabled) throw Error('Permission sessions.content not granted')
-        state.sessionReads.push(structuredClone(args[0]))
-        if (state.readSessionHandler) return state.readSessionHandler(args[0])
-        const s = state.sessions.get(args[0].id)
-        if (!s) throw Error('Session not found')
-        return structuredClone(s.readResult || { status: s.status, seq: s.seq || 0, messages: s.messages || [] })
-      }
-      if (method === 'sessions.stop') {
-        state.sessionStops.push(structuredClone(args[0]))
-        const s = state.sessions.get(args[0].id)
-        if (s) s.status = 'cancelled'
-        return { ok: true }
-      }
+      if (method.startsWith('sessions.')) return sessionCall(state, method, args[0])
+      if (method === 'tools.list') return listTools(state)
       if (method === 'tools.call') {
         const [name, input] = args
+        state.toolCalls.push({name, input:structuredClone(input)})
         if (name === 'list_bots') return { text: '', data: { bots: structuredClone(state.bots) } }
         if (name === 'start_session') {
           if (!state.sessionsEnabled) return { failed: true, text: 'Permission sessions.start not granted' }
           state.sessionStarts.push(structuredClone(input))
           if (state.startSessionHandler) return state.startSessionHandler(input)
-          const sid = 'sess-' + state.sessionStarts.length
-          state.sessions.set(sid, { id: sid, ...structuredClone(input), prompts: [input.prompt], status: 'running', seq: 0, messages: [] })
-          return { text: '', data: { sessionId: sid } }
+          return startSession(state, input)
         }
         if (name === 'handoff_to_bot') {
           state.handoffs.push(structuredClone(input))
@@ -190,7 +154,7 @@ function createRuntime({
 
   return {
     state, store, posted, remoteSent, emit, ui, inviteAll, send, wake, room, last,
-    helpers: exportsObj.__test,
+    helpers: exportsObj.__test, help: exportsObj.group_help,
     advanceClock(ms) { nowMs += ms }
   }
 }
@@ -306,20 +270,11 @@ test('session engine injects bound directory and MCP list, harvests tool summari
   // Simulate session completion with 35 tool calls (should cap at 32) including one failed tool call
   const sid1 = 'sess-1'
   const manyTools = Array.from({ length: 35 }, (_, i) => ({
-    name: i === 2 ? 'mcp:postgres/query' : 'read_file_' + i,
-    status: i === 2 ? 'error' : 'ok',
-    durationMs: 12 + i,
-    detail: i === 2 ? 'connection refused' : 'ok'
+    title: i === 2 ? 'mcp:postgres/query' : 'read_file_' + i,
+    status: i === 2 ? 'failed' : i === 3 ? 'cancelled' : 'completed',
+    output: 'private output'
   }))
-  rt.state.sessions.get(sid1).readResult = {
-    status: 'delivered',
-    reply: '已检查目录，发现 1 个配置问题。',
-    model: 'claude-sonnet',
-    tools: manyTools
-  }
-
-  // Trigger session.turnEnded event (no need to wait for 3.5s poll)
-  await rt.emit('session.turnEnded', { sessionId: sid1 })
+  await rt.emit('session.turnEnded', complete(rt.state.sessions.get(sid1), '已检查目录，发现 1 个配置问题。', manyTools))
 
   const adaMsg = rt.room().log.find(m => m.kind === 'bot' && m.tag === 'ada')
   assert.ok(adaMsg)
@@ -328,7 +283,8 @@ test('session engine injects bound directory and MCP list, harvests tool summari
   assert.equal(adaMsg.tools.length, 32)
   assert.equal(adaMsg.tools[2].name, 'mcp:postgres/query')
   assert.equal(adaMsg.tools[2].status, 'error')
-  assert.equal(adaMsg.tools[2].detail, 'connection refused')
+  assert.equal(adaMsg.tools[3].status, 'error')
+  assert.doesNotMatch(JSON.stringify(adaMsg), /private output/)
 
   // Advance to @ben and verify Ada's tool trace is NOT leaked into Ben's prompt/context
   await rt.wake()
@@ -338,8 +294,7 @@ test('session engine injects bound directory and MCP list, harvests tool summari
   assert.doesNotMatch(benStart.prompt, /mcp:postgres\/query|connection refused|read_file_0/)
 
   // Complete @ben's turn
-  rt.state.sessions.get('sess-2').readResult = { status: 'delivered', reply: '前端侧已确认。' }
-  await rt.emit('session.turnEnded', { sessionId: 'sess-2' })
+  await rt.emit('session.turnEnded', complete(rt.state.sessions.get('sess-2'), '前端侧已确认。'))
   assert.equal(rt.last().round, null)
 
   // Verify guestView strips local workspace, sid, and sessionBinding
@@ -359,8 +314,7 @@ test('session reuse, setAgent on model change, self-heal on archived session, an
   // Turn 1: creates sess-1
   await rt.send('@ada first', 'c1')
   assert.equal(rt.state.sessionStarts.length, 1)
-  rt.state.sessions.get('sess-1').readResult = { status: 'delivered', reply: 'one', seq: 1 }
-  await rt.emit('session.turnEnded', { sessionId: 'sess-1' })
+  await rt.emit('session.turnEnded', complete(rt.state.sessions.get('sess-1'), 'one'))
 
   // Turn 2: same cwd, changed model -> reuses sess-1 via setAgent + send
   rt.helpers.getDb().rooms[0].people[0].model = 'claude-opus'
@@ -369,8 +323,7 @@ test('session reuse, setAgent on model change, self-heal on archived session, an
   assert.equal(rt.state.sessionSetAgents.length, 1)
   assert.equal(rt.state.sessionSetAgents[0].model, 'claude-opus')
   assert.equal(rt.state.sessionSends.length, 1)
-  rt.state.sessions.get('sess-1').readResult = { status: 'delivered', reply: 'two', seq: 2 }
-  await rt.emit('session.turnEnded', { sessionId: 'sess-1' })
+  await rt.emit('session.turnEnded', complete(rt.state.sessions.get('sess-1'), 'two'))
 
   // Turn 3: sess-1 was archived/deleted -> self-heals by recreating sess-2
   rt.state.sessions.delete('sess-1')
@@ -381,7 +334,7 @@ test('session reuse, setAgent on model change, self-heal on archived session, an
   const token = rt.last().round.token
   await rt.ui('stop', { token })
   assert.equal(rt.state.sessionStops.length, 1)
-  assert.equal(rt.state.sessionStops[0].id, 'sess-2')
+  assert.equal(rt.state.sessionStops[0], 'sess-2')
 })
 
 test('workspace out-of-bounds, tool failure, and invalid model report clearly without aborting the round', async () => {
@@ -393,8 +346,9 @@ test('workspace out-of-bounds, tool failure, and invalid model report clearly wi
   rt.state.startSessionHandler = input => {
     if (input.title.includes('@ada')) return { failed: true, text: 'EACCES: path is outside workspace boundary' }
     const sid = 'sess-ok-1'
-    rt.state.sessions.set(sid, { id: sid, status: 'running', readResult: { status: 'delivered', reply: 'Ben completed' } })
-    return { text: '', data: { sessionId: sid } }
+    const result = startSession(rt.state, input, sid)
+    complete(rt.state.sessions.get(sid), 'Ben completed')
+    return result
   }
   await rt.send('@ada @ben check files', 'oob')
   // Ada failed with workspace_out_of_bounds, round stays alive for Ben
@@ -403,29 +357,24 @@ test('workspace out-of-bounds, tool failure, and invalid model report clearly wi
   assert.equal(oobLog?.a?.path, '/restricted/root')
   assert.ok(rt.last().round) // Round NOT aborted!
   await rt.wake()
-  await rt.emit('session.turnEnded', { sessionId: 'sess-ok-1' })
+  await rt.emit('session.turnEnded', { session: { id: 'sess-ok-1' } })
   assert.equal(rt.room().log.at(-1).text, 'Ben completed')
   assert.equal(rt.last().round, null)
 
   // 2. Tool failure during execution on Ada, round still advances to Ben
   rt.state.startSessionHandler = input => {
     const sid = input.title.includes('@ada') ? 'sess-tool-fail' : 'sess-tool-ok'
-    rt.state.sessions.set(sid, {
-      id: sid, status: 'running',
-      readResult: input.title.includes('@ada')
-        ? { status: 'failed', error: 'MCP server crash: exit code 1' }
-        : { status: 'delivered', reply: 'Ben still works' }
-    })
-    return { text: '', data: { sessionId: sid } }
+    const result = startSession(rt.state, input, sid)
+    complete(rt.state.sessions.get(sid), 'Ben still works', [], input.title.includes('@ada') ? 'failed' : 'end_turn')
+    return result
   }
   rt.helpers.getDb().rooms[0].people.forEach(p => { p.sessionBinding = null })
   await rt.send('@ada @ben run mcp', 'tool-err')
-  await rt.emit('session.turnEnded', { sessionId: 'sess-tool-fail' })
+  await rt.emit('session.turnEnded', { session: { id: 'sess-tool-fail' } })
   const toolFailLog = rt.room().log.filter(m => m.e === 'unfinished').at(-1)
-  assert.equal(toolFailLog.a.reason, 'tool_failed')
-  assert.match(toolFailLog.a.detail, /MCP server crash/)
+  assert.equal(toolFailLog.a.reason, 'failed')
   await rt.wake()
-  await rt.emit('session.turnEnded', { sessionId: 'sess-tool-ok' })
+  await rt.emit('session.turnEnded', { session: { id: 'sess-tool-ok' } })
   assert.equal(rt.room().log.at(-1).text, 'Ben still works')
   assert.equal(rt.last().round, null)
 
@@ -435,15 +384,16 @@ test('workspace out-of-bounds, tool failure, and invalid model report clearly wi
   rt.state.startSessionHandler = input => {
     if (input.title.includes('@ada')) return { failed: true, text: 'Invalid model: nonexistent-model-x' }
     const sid = 'sess-model-ok'
-    rt.state.sessions.set(sid, { id: sid, status: 'running', readResult: { status: 'delivered', reply: 'Ben after invalid model' } })
-    return { text: '', data: { sessionId: sid } }
+    const result = startSession(rt.state, input, sid)
+    complete(rt.state.sessions.get(sid), 'Ben after invalid model')
+    return result
   }
   await rt.send('@ada @ben test model', 'model-err')
   const modelFailLog = rt.room().log.filter(m => m.e === 'unfinished').at(-1)
   assert.equal(modelFailLog.a.reason, 'invalid_model')
   assert.equal(modelFailLog.a.model, 'nonexistent-model-x')
   await rt.wake()
-  await rt.emit('session.turnEnded', { sessionId: 'sess-model-ok' })
+  await rt.emit('session.turnEnded', { session: { id: 'sess-model-ok' } })
   assert.equal(rt.room().log.at(-1).text, 'Ben after invalid model')
   assert.equal(rt.last().round, null)
 })
@@ -458,13 +408,14 @@ test('missing bound directory falls back once to default directory with deduplic
     calls++
     if (input.project === '/nonexistent/dir') return { failed: true, text: 'ENOENT: directory not found' }
     const sid = 'sess-fallback'
-    rt.state.sessions.set(sid, { id: sid, status: 'running', readResult: { status: 'delivered', reply: 'Ran in default dir' } })
-    return { text: '', data: { sessionId: sid } }
+    const result = startSession(rt.state, input, sid)
+    complete(rt.state.sessions.get(sid), 'Ran in default dir')
+    return result
   }
   await rt.send('@ada inspect', 'fb')
   assert.equal(calls, 2)
   assert.ok(rt.room().log.some(m => m.e === 'workspace_fallback' && m.a?.path === '/nonexistent/dir'))
-  await rt.emit('session.turnEnded', { sessionId: 'sess-fallback' })
+  await rt.emit('session.turnEnded', { session: { id: 'sess-fallback' } })
   assert.equal(rt.room().log.at(-1).text, 'Ran in default dir')
 })
 
@@ -491,4 +442,259 @@ test('missing session permissions gracefully degrade to handoff engine, and cros
   })
   assert.equal(rt.state.handoffs.length, 2)
   assert.equal(rt.state.handoffs[1].mode, 'read-only')
+})
+
+for (const [release, hostTools] of [
+  ['v0.1.108 / v0.1.111', []],
+  ['v0.1.112 / v0.2.3', ['list_bots', 'handoff_to_bot']],
+  ['list only', ['list_bots']],
+  ['handoff only', ['handoff_to_bot']]
+]) {
+  test('host selection follows each tool schema: ' + release, async () => {
+    const rt = createRuntime({ sessionsEnabled:false })
+    rt.state.hostTools = hostTools
+    rt.state.bots[0].mainSessionId = 'mine'
+    rt.state.bots.push(
+      { id:'a', handle:'ada', mainSessionId:'mine', agentId:'remote', hostId:'peer' },
+      { id:'x', handle:'ada', mainSessionId:'theirs', hostId:'peer' }
+    )
+    const page = await rt.inviteAll()
+    assert.equal(page.bots.length, 2)
+    assert.equal(page.room.people[0].resolvedModel.agent, 'claude')
+    await rt.ui('authorize', {key:page.bots[0].key, on:true})
+    assert.equal(JSON.parse(await rt.help({op:'list'}, {session:'mine'}))[0].group, 'home')
+    await assert.rejects(rt.help({op:'list'}, {session:'theirs'}), /identity unknown/)
+    await rt.send('@ada local')
+    await rt.wake()
+    rt.helpers.getDb().shared.push({host:'peer', id:'a'})
+    await rt.emit('remote.message', { channel:'botgroups-v3', fromHostId:'peer',
+      payload:{op:'ask', key:'a'.repeat(24), id:'a', body:{text:'shared'}} })
+    assert.deepEqual(rt.state.handoffs.map(h => h.mode), ['default','read-only'])
+    for (const {name,input} of rt.state.toolCalls) {
+      assert.equal(input.host, hostTools.includes(name) ? 'local' : undefined)
+    }
+    assert.equal(rt.state.toolCalls.some(c => c.name === 'read_bot_work'), true)
+  })
+}
+
+test('a saved local member missing from the local list cannot resolve to a paired Bot', async () => {
+  const rt = createRuntime()
+  await rt.inviteAll()
+  rt.state.bots[0].hostId = 'peer'
+  await rt.send('@ada test')
+  assert.equal(rt.room().log.at(-1).a.reason, 'reselect_bot')
+  assert.equal(rt.state.sessionStarts.length + rt.state.handoffs.length, 0)
+})
+
+test('new, reused and queued turns match their own prompt across pages, wakes and restart', async () => {
+  const rt = createRuntime()
+  await rt.inviteAll()
+  await rt.send('@ada first')
+  assert.equal(rt.state.sessionStarts[0].project, null)
+  const session = rt.state.sessions.get('sess-1')
+  const event = complete(session, 'first')
+  await Promise.all([rt.emit('session.turnEnded', event), rt.wake(), rt.emit('session.activityChanged', event)])
+  assert.equal(rt.room().log.at(-1).workspace, '/scratch/sess-1')
+  await rt.send('@ada second', 'second')
+  await rt.emit('session.turnEnded', complete(session, 'second'))
+  rt.state.sendSessionHandler = ({id, text}) => {
+    session.queue = {paused:false, items:[{own:true, text}]}
+    return {id, delivered:'queued'}
+  }
+  await rt.send('@ada third', 'third')
+  await rt.wake()
+  assert.equal(rt.last().round.current.state, 'queued')
+  assert.equal(rt.room().active.job.turnBaseline, 2)
+  session.queue.paused = true
+  await rt.wake()
+  assert.equal(rt.last().round.current.state, 'paused')
+  session.prompt = 'outside this round'
+  complete(session, 'unrelated')
+  session.prompt = session.queue.items[0].text
+  session.queue = null
+  complete(session, 'third')
+  session.prompt = 'outside this round'
+  for (let i = 0; i < 6; i++) complete(session, 'other')
+  const next = createRuntime({storage:Object.fromEntries(rt.store)})
+  next.state.sessions.set(session.id, session)
+  await next.wake()
+  await next.wake()
+  assert.deepEqual(next.room().log.filter(m => m.kind === 'bot').map(m => m.text), ['first','second','third'])
+  assert.ok(next.state.sessionReads.some(read => read.before && read.tools))
+  assert.equal(next.state.sessionStarts.length + next.state.handoffs.length + next.state.sessionSends.length, 0)
+})
+
+test('a queued turn times out without stopping another turn or clearing unrelated messages', async () => {
+  const rt = createRuntime()
+  await rt.inviteAll()
+  await rt.send('@ada first')
+  const session = rt.state.sessions.get('sess-1')
+  await rt.emit('session.turnEnded', complete(session, 'first'))
+  session.state = 'running'
+  rt.state.sendSessionHandler = ({id, text}) => {
+    session.queue = {paused:false, items:[
+      {id:'user', own:false, text},
+      {id:'other', own:true, text:'unrelated message'},
+      {id:'ours', own:true, text}
+    ]}
+    return {id, delivered:'queued'}
+  }
+  await rt.send('@ada second', 'second')
+  rt.advanceClock(600001)
+  await rt.wake()
+  assert.equal(rt.room().log.at(-1).a.reason, 'turn_deadline_exceeded')
+  assert.deepEqual(session.queue.items.map(item => item.id), ['user','other'])
+  assert.equal(rt.state.sessionStops.length, 0)
+})
+
+test('reusing a session accepts the native asking modes returned by Droid', async () => {
+  for (const mode of ['normal','spec']) {
+    const rt = createRuntime({bots:[{id:'a', handle:'ada', name:'Ada', agentId:'droid'}]})
+    rt.state.startSessionHandler = input => startSession(rt.state, input, 'droid', {mode:{id:mode}})
+    await rt.inviteAll()
+    await rt.send('@ada first')
+    await rt.emit('session.turnEnded', complete(rt.state.sessions.get('droid'), 'one'))
+    await rt.send('@ada second', 'second')
+    assert.equal(rt.state.sessionSends.length, 1)
+    assert.equal(rt.room().people[0].sessionBinding.mode, mode)
+  }
+})
+
+test('failed baseline, invalid receipt or uncertain send cannot resend or harvest the last reply', async () => {
+  for (const fail of ['baseline','receipt','send']) {
+    const rt = createRuntime()
+    await rt.inviteAll()
+    await rt.send('@ada one')
+    await rt.emit('session.turnEnded', complete(rt.state.sessions.get('sess-1'), 'old'))
+    if (fail === 'baseline') rt.state.readSessionHandler = () => { throw Error('permission denied') }
+    rt.state.sendSessionHandler = () => {
+      if (fail === 'send') throw Error('No session sess-1')
+      return {id:'sess-1', delivered:false}
+    }
+    await rt.send('@ada two', 'two')
+    await rt.wake()
+    assert.equal(rt.state.sessionSends.length, fail === 'baseline' ? 0 : 1)
+    assert.equal(rt.state.handoffs.length, 0)
+    assert.equal(rt.state.sessionStarts.length, 1)
+    assert.equal(rt.room().log.filter(m => m.text === 'old').length, 1)
+    assert.equal(rt.room().log.at(-1).a.reason, fail === 'baseline' ? 'session_permission' : 'unknown_submit')
+  }
+})
+
+test('held session and permission requests wait for the user, and record effective choices', async () => {
+  const rt = createRuntime()
+  await rt.inviteAll()
+  rt.state.startSessionHandler = input => startSession(rt.state, input, 'held', {
+    mode_lowered:true, mode:{id:'read-only'}, held:true
+  })
+  await rt.send('@ada review')
+  const s = rt.state.sessions.get('held')
+  assert.equal(rt.last().round.current.state, 'needs')
+  assert.equal(rt.room().people[0].sessionBinding.mode, 'read-only')
+  assert.ok(rt.room().log.some(m => m.e === 'session_mode'))
+  await rt.wake()
+  assert.equal(rt.last().round.current.state, 'needs')
+  for (const item of [{state:'awaiting_permission'}, {attention:'permission'}, {waiting:1}]) {
+    Object.assign(s, {state:'running', attention:'none', waiting:0}, item)
+    await rt.emit('session.activityChanged', {session:{id:'held'}})
+    assert.equal(rt.last().round.current.state, 'needs')
+  }
+  assert.equal(rt.state.sessionSends.length, 0)
+  assert.equal(rt.state.handoffs.length, 0)
+  await rt.emit('session.turnEnded', complete(s, 'approved manually'))
+  assert.equal(rt.room().log.at(-1).text, 'approved manually')
+  await rt.ui('room_execution', {executionMode:'discuss'})
+  rt.state.setAgentHandler = input => ({...s, ...input, mode:'full-access'})
+  await rt.send('@ada discuss', 'd')
+  assert.equal(rt.room().log.at(-1).a.reason, 'session_mode_unknown')
+  assert.equal(rt.state.sessionSends.length, 0)
+})
+
+test('unlimited turns still settle closed, refused, invalid and inaccessible sessions', async () => {
+  for (const [kind, reason] of [['closed','no_session'],['refusal','failed'],['bad args','tool_failed'],['permission','session_permission']]) {
+    const rt = createRuntime()
+    await rt.inviteAll()
+    await rt.ui('room_limits', {limits:{turnTimeoutMinutes:0}})
+    await rt.send('@ada review')
+    const s = rt.state.sessions.get('sess-1')
+    complete(s, 'never include', [], kind === 'refusal' ? kind : 'end_turn')
+    if (kind === 'closed') s.state = 'closed'
+    if (kind === 'bad args' || kind === 'permission') rt.state.readSessionHandler = () => { throw Error(kind) }
+    await rt.wake()
+    assert.equal(rt.room().active, null)
+    assert.equal(rt.room().log.at(-1).a.reason, reason)
+    assert.equal(rt.state.handoffs.length, 0)
+  }
+})
+
+test('denied project never falls back, even when error text also mentions permission or ENOENT', async () => {
+  const rt = createRuntime()
+  await rt.inviteAll()
+  await rt.ui('room_workspace', {workspace:'/restricted'})
+  rt.state.startSessionHandler = () => ({failed:true, text:'Permission denied for project, ENOENT'})
+  await rt.send('@ada inspect')
+  assert.equal(rt.state.handoffs.length, 0)
+  assert.equal(rt.state.sessionStarts.length, 1)
+  assert.equal(rt.room().log.at(-1).a.reason, 'workspace_out_of_bounds')
+})
+
+test('partial permissions are detected before submission and never widen a discussion handoff', async () => {
+  for (const missing of ['sessions.start','sessions.control','sessions.content']) {
+    const rt = createRuntime({settings:{defaultExecutionMode:'discuss'}})
+    rt.state.missingPermission = missing
+    await rt.inviteAll()
+    assert.equal(rt.last().capabilities.canDriveSessions, false)
+    await rt.send('@ada check')
+    assert.equal(rt.state.sessionStarts.length, 0)
+    assert.equal(rt.state.handoffs.length, 1)
+    assert.equal(rt.state.handoffs[0].mode, 'read-only')
+    assert.equal(rt.room().log.filter(m => m.e === 'session_driver_degraded').length, 1)
+  }
+})
+
+test('data from a previous turn and a poll finishing after stop cannot complete a new turn', async () => {
+  const rt = createRuntime()
+  await rt.inviteAll()
+  await rt.send('@ada first')
+  const session = rt.state.sessions.get('sess-1')
+  await rt.emit('session.turnEnded', complete(session, 'first answer'))
+  await rt.send('@ada second', 'second')
+  session.state = 'ready'
+  session.lastTurn = {outcome:'end_turn'}
+  await rt.wake()
+  assert.equal(rt.last().round.current.tag, 'ada')
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  rt.state.readSessionHandler = () => {
+    started.resolve()
+    return release.promise
+  }
+  const pending = rt.wake()
+  await started.promise
+  const late = {number:2, user:session.prompt, assistant:'late'}
+  await rt.ui('stop', {token:rt.last().round.token})
+  rt.state.readSessionHandler = null
+  await rt.send('@ada third', 'third')
+  release.resolve({total:2, turns:[late], moreBefore:2})
+  await pending
+  await rt.emit('session.turnEnded', complete(session, 'third answer'))
+  assert.deepEqual(rt.room().log.filter(m => m.kind === 'bot').map(m => m.text), ['first answer','third answer'])
+})
+
+test('a missing workspace is retried only on a definite rejection and clears the old prompt directory', async () => {
+  const rt = createRuntime()
+  await rt.inviteAll()
+  await rt.ui('room_workspace', {workspace:'/missing'})
+  rt.state.startSessionHandler = input => {
+    if (input.project) return {failed:true,text:'ENOENT: directory not found'}
+    return startSession(rt.state, input)
+  }
+  await rt.send('@ada inspect')
+  assert.deepEqual(rt.state.sessionStarts.map(i => i.project), ['/missing',null])
+  assert.doesNotMatch(rt.state.sessionStarts[1].prompt, /\/missing/)
+  await rt.ui('stop', {token:rt.last().round.token})
+  rt.state.startSessionHandler = () => { throw Error('Network disconnected, ENOENT') }
+  await rt.send('@ada inspect', 'other')
+  assert.equal(rt.state.sessionStarts.length, 3)
+  assert.equal(rt.state.handoffs.length, 0)
 })

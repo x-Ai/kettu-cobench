@@ -9,6 +9,7 @@ import { icon } from '../sh.kettu/ui/dom.js'
 import { language, t } from '../sh.kettu/ui/i18n.js'
 import { infoPanel } from '../sh.kettu/ui/panel.js'
 
+const defaults = {executionMode:'work', limits:{maxRounds:3, maxMessages:10, turnTimeoutMinutes:10}}
 const now = new Date(2026,11,25,9,5).getTime()
 const ada = {key:'a',id:'1',name:'Ada',tag:'ada',handle:'ada',role:'database',host:'local',state:'ok',canAsk:false}
 const ben = {key:'b',id:'2',name:'Benjamin',tag:'bn',handle:'bn',role:'frontend',host:'peer',label:'Laptop'}
@@ -60,7 +61,7 @@ function text(node) {
 }
 
 for (const [type, label, fields, code] of [
-  ['create','新建',{title:'Beta'},'name_required'],
+  ['create','新建',{title:'Beta',...defaults},'name_required'],
   ['remove','移出群聊',{key:ada.key},'missing_member']
 ]) {
   test(type + ' dialogs keep errors visible and close only after success', ctx => {
@@ -90,6 +91,7 @@ for (const [type, label, fields, code] of [
 
   test(type + ' dialogs refuse to submit into another group', ctx => {
     const {ui,room,sent,dialog} = page(ctx,type)
+    if (type === 'create') input(id(dialog(),'newName'),'Beta')
     room.id = 'other'
     click(button(dialog(),label))
     assert.deepEqual(sent, [])
@@ -482,7 +484,7 @@ test('new group suggests selected names until the user edits the title', ctx => 
   click(button(dialog(),'Benjamin'))
   assert.equal(id(dialog(),'newName').attrs.value,'My title')
   click(button(dialog(),'新建'))
-  assert.deepEqual(sent,[{type:'create',title:'My title',room:'home',keys:['a','b']}])
+  assert.deepEqual(sent,[{type:'create',title:'My title',room:'home',keys:['a','b'],...defaults}])
 })
 
 test('a recovered Bot list clears the refresh notice as well as the banner',ctx => {
@@ -743,4 +745,56 @@ test('delete is enabled for one group, names it, and waits for confirmation',ctx
   assert.match(text(dialog()),/Alpha/)
   click(button(dialog(),t('cancel')))
   assert.deepEqual(sent,[])
+})
+
+for (const [current, mode] of [['discuss','work'], ['work','discuss']]) {
+  test('create from ' + current + ' displays and saves global ' + mode + ' defaults', async ctx => {
+    const w = world({settings:{defaultExecutionMode:mode, defaultMaxRounds:7, defaultMaxMessages:22,
+      defaultTurnTimeoutMinutes:0}})
+    await w.ui('open')
+    await w.ui('room_execution', {executionMode:current})
+    const existing = await w.ui('room_limits', {limits:{maxRounds:2, maxMessages:4, turnTimeoutMinutes:5}})
+    const {ui, dialog, sent, ack} = page(ctx, 'create')
+    ui.data = existing
+    const form = dialog()
+    assert.equal(key(form,mode).attrs['aria-pressed'], 'true')
+    assert.equal(id(form,'newLimitRounds').attrs.value, '7')
+    assert.equal(id(form,'newLimitMessages').attrs.value, '22')
+    assert.equal(id(form,'newLimitTimeout').attrs.value, '0')
+    input(id(form,'newName'), 'New')
+    click(button(dialog(),'新建'))
+    const created = await w.ui('create', sent[0])
+    assert.equal(created.room.executionMode, mode)
+    assert.deepEqual(created.room.limits, existing.defaults.limits)
+    ack('create')
+    ui.data = created
+    ui.dialog = {type:'create', room:created.room.id, name:'Custom', query:''}
+    click(key(dialog(),current))
+    input(id(dialog(),'newLimitRounds'), '8')
+    input(id(dialog(),'newLimitTimeout'), '15')
+    click(button(dialog(),'新建'))
+    const custom = await w.ui('create', sent[1])
+    const reload = world({storage:Object.fromEntries(w.plugin.storage)})
+    const restored = await reload.ui('open')
+    assert.equal(restored.room.id, custom.room.id)
+    assert.equal(restored.room.executionMode, current)
+    assert.deepEqual(restored.room.limits, {maxRounds:8, maxMessages:22, turnTimeoutMinutes:15})
+    assert.equal(reload.room('home').executionMode, current)
+    assert.deepEqual(reload.room('home').limits, existing.room.limits)
+  })
+}
+
+test('a member config receipt only closes the draft whose workspace was saved', ctx => {
+  const {room,panel,sent,ack} = page(ctx)
+  click(button(panel(),'更多 @ada'))
+  const workspace = () => button(key(panel(),'a'), t('memberWorkspace'))
+  input(workspace(), '/first')
+  click(button(key(panel(),'a'),'保存'))
+  assert.equal(sent[0].workspace, '/first')
+  input(workspace(), '/second')
+  room.people = [{...ada, workspace:'/first'}]
+  ack('member_config')
+  assert.equal(workspace().attrs.value, '/second')
+  click(button(key(panel(),'a'),'保存'))
+  assert.equal(sent[1].workspace, '/second')
 })

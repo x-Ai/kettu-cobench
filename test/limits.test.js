@@ -80,6 +80,7 @@ function createHarness(opts = {}) {
         if (state.stopError) throw state.stopError
         return { id: args[0].id, ...state.stopResult }
       }
+      if (method === 'tools.list') return {tools:['list_bots','handoff_to_bot'].map(name => ({name, inputSchema:{type:'object'}}))}
       if (method === 'tools.call') {
         const [name, input] = args
         if (name === 'list_bots') return { text: '', data: { bots: structuredClone(state.bots) } }
@@ -428,4 +429,61 @@ test('user stop also calls sessions.stop when the active turn has a session id',
   assert.deepEqual(h.stoppedSessions, ['sess-stop-1'])
   assert.equal(h.last().round, null)
   assert.equal(h.last().room.log.at(-1).e, 'stopped')
+})
+
+test('paused, quota and approval waits respect the deadline and require a positive stop receipt', async () => {
+  for (const timeout of [0,10]) {
+    const h = createHarness()
+    await h.invite(1)
+    await h.ui('room_limits', {limits:{turnTimeoutMinutes:timeout}})
+    await h.send('@ada task')
+    const continuesAt = Date.UTC(2027,0,1)
+    const request = {status:'paused', sessionId:'work'}
+    h.state.read = ({requestId:id, botId}) => ({data:{request:{id,botId,...request},reply:'finished'}})
+    await h.wake()
+    assert.equal(h.last().round.current.state, 'paused')
+    request.status = 'running'
+    request.continuesAt = continuesAt
+    await h.wake()
+    assert.equal(h.last().round.current.state, 'quota')
+    assert.equal(h.last().round.current.continuesAt, continuesAt)
+    const history = await h.emit('view.data', {view:'history', locale:'en', params:{group:'home'}})
+    assert.match(history.rows[0].title, /quota.*2027-01-01/)
+    h.state.stopResult = {}
+    h.advanceTime(601000)
+    await h.wake()
+    if (timeout) {
+      assert.equal(h.room().log.at(-1).a.reason, 'turn_deadline_unconfirmed')
+      request.status = 'delivered'
+      await h.wake()
+      assert.equal(h.room().log.some(m => m.text === 'finished'), false)
+    } else {
+      delete request.continuesAt
+      for (const [status, state] of [['waiting_user','needs'], ['running','working']]) {
+        request.status = status
+        await h.wake()
+        assert.equal(h.last().round.current.state, state)
+        assert.equal(h.last().round.current.continuesAt, undefined)
+      }
+      request.status = 'delivered'
+      await h.wake()
+      assert.equal(h.room().log.at(-1).text, 'finished')
+    }
+    assert.equal(h.state.handoffs.length, 1)
+  }
+})
+
+test('timeout stops the handoff work and leaves its separate approval session alone', async () => {
+  const h = createHarness()
+  await h.invite(1)
+  await h.send('@ada wait')
+  h.state.read = ({requestId:id, botId}) => ({data:{request:{
+    id, botId, status:'waiting_user', sessionId:'work', escalatedSessionId:'review'
+  }}})
+  await h.wake()
+  assert.equal(h.last().round.current.sid, 'review')
+  h.advanceTime(601000)
+  await h.wake()
+  assert.deepEqual(h.stoppedSessions, ['work'])
+  assert.equal(h.room().log.at(-1).a.reason, 'turn_deadline_exceeded')
 })

@@ -34,14 +34,31 @@
 
 | 权限 | 用途 |
 | :--- | :--- |
-| `bots.manage` | 列出可用 Bot（`list_bots`）、交接只读任务（`handoff_to_bot`）并读取答复（`read_bot_work`），不修改全局 Bot 配置。 |
+| `bots.manage` | 列出可用 Bot（`list_bots`）、交接本机任务和只读共享任务（`handoff_to_bot`）并读取答复（`read_bot_work`），不修改全局 Bot 配置。 |
 | `remote.hosts`, `remote.stream` | 发现配对电脑，跨机同步共享成员、任务、答复及各电脑上的群聊列表、消息与页面操作。 |
 | `models.ask` | 未点名时调用 Kettu 轻量模型，按成员职责自动选人。 |
 | `background` | 后台推进讨论回合、轮询答复、续期远端任务有效期并清理过期求助票据。 |
 | `tools` | 注册 `group_help` 工具，供已授权 Bot 在个人会话里向群内同事求助。 |
 | `workspace.read`, `projects.paths`, `projects.add` | 读取项目、智能体与 MCP 列表，解析绑定项目路径，以及在建群时将目录注册为 Kettu 项目。 |
 | `providers.read` | 拉取已启用的模型服务商与模型目录，供成员独立模型选择。 |
-| `sessions.summary`, `sessions.start`, `sessions.control`, `sessions.content` | 为本机成员在绑定目录内创建或复用会话、切换模型与智能体、读取答复与工具摘要、中止超时或手动停止的回合；未授予时降级到 `handoff_to_bot`。 |
+| `sessions.summary`, `sessions.start`, `sessions.control`, `sessions.content` | 为本机成员在绑定目录内创建或复用会话、切换模型与智能体、读取答复与工具摘要、中止超时或手动停止的回合。提交前检测到会话权限不足时可改用 `handoff_to_bot`。提交后读取失败不会自动重发。 |
+
+## 会话行为与升级
+
+- 没有绑定目录时，本机会话使用临时目录。宿主明确返回目录不存在时，可改用临时目录重试一次。拒绝访问时不会重试。实际权限模式由宿主决定，首条消息暂挂或需要审批时，请在 Kettu 会话中确认。
+- 暂停、等待额度恢复和待确认时间都计入回合超时。填 0 可无限等待。超时后如果没有确认停止，后台任务仍可能继续运行。
+- 共作台给本机会话的提示词加上本轮标识。手动发送暂挂消息时请保留标识。建议在升级和回滚前结束进行中的回合。若旧版已提交的任务缺少可验证的轮次，请先检查原会话再决定是否重发。历史群数据无需转换。
+
+## 开发测试
+
+在仓库根目录使用 Node.js 22 或更高版本。每个版本首次测试时需要连接 GitHub，获取[官方测试工具和工具表](https://github.com/KettuAI/Kettu/tree/v0.2.3/packages/plugin-api)。`testing/sdk.js` 固定宿主提交，在加载前校验 Git 对象编号，缓存位于 `node_modules/.cobench/`，仅供测试使用。
+
+```sh
+npm test
+KETTU_VERSION=v0.1.108 npm test
+```
+
+默认测试 v0.2.3。测试通过模拟会话和配对主机检查行为，发布前还需在真实 Kettu 中验证权限、升级与双机协作。
 
 ## 致谢
 

@@ -124,7 +124,8 @@ function groupRow(g) {
   const when = last && day(last.at)
   const who = last?.kind === 'owner' ? t('me') : last?.tag
   const round = room.id === g.id ? ui.data.round : null
-  const waiting = ['host','queued'].includes(round?.current?.state)
+  const state = round?.current?.state || g.currentState
+  const waiting = ['host','queued','paused','quota'].includes(state)
   let line = t(g.n ? 'no_messages' : 'no_people')
   if (g.n && last) line = t('last_line', {who, text:last.text.replace(/\s+/g,' ')})
   if (g.live) {
@@ -132,8 +133,9 @@ function groupRow(g) {
     if (g.needs) line = t('approval',{tag})
     else if (round?.selecting) line = t('picking') + '…'
     else if (!tag) line = t('inProgress')
-    else if (round?.current?.state === 'host') line = tag + ' ' + t('waitingHost')
-    else if (round?.current?.state === 'queued') line = tag + ' ' + t('inQueue')
+    else if (state === 'host') line = tag + ' ' + t('waitingHost')
+    else if (state === 'queued') line = tag + ' ' + t('inQueue')
+    else if (state === 'paused' || state === 'quota') line = tag + ' ' + t(state)
     else line = t('working',{tag}) + '…'
   }
   return h('button', {

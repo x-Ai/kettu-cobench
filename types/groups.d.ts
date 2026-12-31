@@ -52,7 +52,8 @@ export interface MemberSessionBinding {
   agent: string | null
   model: string | null
   effort: ReasoningEffort | null
-  mode: string
+  mode: string | null
+  requested?: Pick<MemberSessionBinding, 'cwd' | 'agent' | 'model' | 'effort' | 'mode'>
   updatedAt: number
 }
 
@@ -198,7 +199,14 @@ export type UiCommand =
       executionMode?: ExecutionMode
       limits?: Partial<GroupLimits>
     }
-  | { type: 'add_project_and_create'; path: string; title?: string; keys?: string[] }
+  | {
+      type: 'add_project_and_create'
+      path: string
+      title?: string
+      keys?: string[]
+      executionMode?: ExecutionMode
+      limits?: Partial<GroupLimits>
+    }
   | { type: 'open_project_room'; projectKey: string; title?: string; keys?: string[] }
   | { type: 'room_workspace'; room: string; projectKey?: string | null; workspace?: string }
   | { type: 'room_execution'; room: string; executionMode: ExecutionMode }

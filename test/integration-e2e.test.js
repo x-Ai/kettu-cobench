@@ -1,3 +1,4 @@
+import { listTools, sessionCall, startSession, complete } from '../testing/sessions.js'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -18,8 +19,8 @@ function createIntegratedRuntime(opts = {}) {
 
   const state = {
     bots: structuredClone(opts.bots || [
-      { id: 'a', handle: 'ada', name: 'Ada', description: 'backend', agent: 'claude', model: 'claude-3-7' },
-      { id: 'b', handle: 'ben', name: 'Ben', description: 'frontend', agent: 'codex', model: 'gpt-5' },
+      { id: 'a', handle: 'ada', name: 'Ada', description: 'backend', agentId: 'claude', model: 'claude-3-7' },
+      { id: 'b', handle: 'ben', name: 'Ben', description: 'frontend', agentId: 'codex', model: 'gpt-5' },
       { id: 'c', handle: 'cy', name: 'Cy', description: 'qa' }
     ]),
     hosts: structuredClone(opts.hosts || []),
@@ -44,6 +45,7 @@ function createIntegratedRuntime(opts = {}) {
     sessionSends: [],
     sessionSetAgents: [],
     sessionStops: [],
+    sessionReads: [],
     handoffs: [],
     addedProjects: [],
     startSessionHandler: null,
@@ -81,49 +83,10 @@ function createIntegratedRuntime(opts = {}) {
         const name = path.split(/[\\/]/).filter(Boolean).pop() || 'proj'
         const proj = { key: 'proj-added-' + state.addedProjects.length, name, path }
         if (!state.projects.some(p => p.path === path)) state.projects.push(proj)
-        return { status: 'added', project: proj }
+        return { outcome: 'added', added: true, project: { ...proj, projectKey: proj.key, projectName: name } }
       }
-      if (method === 'sessions.list') {
-        if (!state.sessionsEnabled) throw Error('Permission sessions.summary not granted')
-        return [...state.sessions.values()]
-      }
-      if (method === 'sessions.setAgent') {
-        if (!state.sessionsEnabled) throw Error('Permission sessions.control not granted')
-        state.sessionSetAgents.push(structuredClone(args[0]))
-        const s = state.sessions.get(args[0].id)
-        if (!s) throw Error('Session not found')
-        Object.assign(s, args[0])
-        return { ok: true }
-      }
-      if (method === 'sessions.send') {
-        if (!state.sessionsEnabled) throw Error('Permission sessions.control not granted')
-        state.sessionSends.push(structuredClone(args[0]))
-        const s = state.sessions.get(args[0].id)
-        if (!s) throw Error('Session not found')
-        s.status = 'running'
-        s.lastPrompt = args[0].text
-        return { ok: true }
-      }
-      if (method === 'sessions.read') {
-        if (!state.sessionsEnabled) throw Error('Permission sessions.content not granted')
-        if (state.readSessionHandler) return state.readSessionHandler(args[0])
-        const s = state.sessions.get(args[0].id)
-        if (!s) throw Error('Session not found')
-        return {
-          status: s.status,
-          seq: s.seq || 0,
-          reply: s.reply || '',
-          model: s.model,
-          tools: s.tools || []
-        }
-      }
-      if (method === 'sessions.stop') {
-        state.sessionStops.push(args[0].id)
-        if (state.stopSessionHandler) return state.stopSessionHandler(args[0])
-        const s = state.sessions.get(args[0].id)
-        if (s) s.status = 'cancelled'
-        return { stopped: true }
-      }
+      if (method.startsWith('sessions.')) return sessionCall(state, method, args[0])
+      if (method === 'tools.list') return listTools(state)
       if (method === 'tools.call') {
         const [name, input] = args
         toolCalls.push({ name, input: structuredClone(input) })
@@ -132,9 +95,7 @@ function createIntegratedRuntime(opts = {}) {
           if (!state.sessionsEnabled) return { failed: true, text: 'Permission sessions.start not granted' }
           state.sessionStarts.push(structuredClone(input))
           if (state.startSessionHandler) return state.startSessionHandler(input)
-          const sid = 'sess-' + state.sessionStarts.length
-          state.sessions.set(sid, { id: sid, ...structuredClone(input), status: 'running', seq: 0, reply: '', tools: [] })
-          return { text: '', data: { sessionId: sid } }
+          return startSession(state, input)
         }
         if (name === 'handoff_to_bot') {
           state.handoffs.push(structuredClone(input))
@@ -201,8 +162,8 @@ test('E2E: project binding + 4-level workspace + independent models + session to
 
   // Open via project menu slot (Channel A)
   const slotRes = await rt.emit('slot.run', {
-    slot: 'project-group',
-    project: { key: 'proj-main', name: 'MainRepo', path: '/repo/main' }
+    slot: 'menu.item', id: 'project-group', in: 'project', locale: 'en',
+    project: { projectKey: 'proj-main', projectName: 'MainRepo', projectPath: '/repo/main' }
   })
   assert.equal(slotRes?.open?.view, 'room')
 
@@ -240,13 +201,10 @@ test('E2E: project binding + 4-level workspace + independent models + session to
 
   // Ada delivers with tool + MCP call summary
   const s1 = rt.state.sessions.get('sess-1')
-  s1.status = 'delivered'
-  s1.reply = 'Backend schema verified.'
-  s1.tools = [
-    { name: 'read_file', status: 'ok', durationMs: 12 },
-    { name: 'mcp:postgres/query', status: 'ok', durationMs: 45 }
-  ]
-  await rt.emit('session.turnEnded', { sessionId: 'sess-1' })
+  await rt.emit('session.turnEnded', complete(s1, 'Backend schema verified.', [
+    { title: 'read_file', status: 'completed' },
+    { title: 'mcp:postgres/query', status: 'completed' }
+  ]))
 
   // Advance to Ben
   await rt.wake()
@@ -258,9 +216,7 @@ test('E2E: project binding + 4-level workspace + independent models + session to
   assert.doesNotMatch(rt.state.sessionStarts[1].prompt, /read_file/)
 
   const s2 = rt.state.sessions.get('sess-2')
-  s2.status = 'delivered'
-  s2.reply = 'Frontend build green.'
-  await rt.emit('session.turnEnded', { sessionId: 'sess-2' })
+  await rt.emit('session.turnEnded', complete(s2, 'Frontend build green.'))
 
   const stored = rt.room()
   const adaMsg = stored.log.find(m => m.tag === 'ada')
@@ -274,9 +230,7 @@ test('E2E: project binding + 4-level workspace + independent models + session to
   assert.equal(rt.state.sessionStarts.length, 2, 'Ada reuses existing session for unchanged member workspace')
   assert.equal(rt.state.sessionSends.length, 1)
   assert.equal(rt.state.sessionSends[0].id, 'sess-1')
-  s1.status = 'delivered'
-  s1.reply = 'Pong from backend.'
-  await rt.emit('session.turnEnded', { sessionId: 'sess-1' })
+  await rt.emit('session.turnEnded', complete(s1, 'Pong from backend.'))
 
   await rt.ui('send', { text: '@ben ping', client: 'c3' })
   assert.equal(rt.state.sessionStarts.length, 3, 'Ben starts a fresh session when room workspace overrides project')
@@ -295,9 +249,7 @@ test('E2E: changing model calls setAgent on reused session, clearing model start
   await rt.ui('send', { text: '@ada turn 1', client: 'c1' })
   assert.equal(rt.state.sessionStarts.length, 1)
   assert.equal(rt.state.sessionStarts[0].model, 'claude-sonnet-4')
-  rt.state.sessions.get('sess-1').status = 'delivered'
-  rt.state.sessions.get('sess-1').reply = 'done 1'
-  await rt.emit('session.turnEnded', { sessionId: 'sess-1' })
+  await rt.emit('session.turnEnded', complete(rt.state.sessions.get('sess-1'), 'done 1'))
 
   // Switch to another explicit model -> reuse sess-1 + setAgent
   await rt.ui('member_config', { key: adaKey, model: 'o4-mini' })
@@ -305,9 +257,7 @@ test('E2E: changing model calls setAgent on reused session, clearing model start
   assert.equal(rt.state.sessionStarts.length, 1)
   assert.equal(rt.state.sessionSetAgents.length, 1)
   assert.equal(rt.state.sessionSetAgents[0].model, 'o4-mini')
-  rt.state.sessions.get('sess-1').status = 'delivered'
-  rt.state.sessions.get('sess-1').reply = 'done 2'
-  await rt.emit('session.turnEnded', { sessionId: 'sess-1' })
+  await rt.emit('session.turnEnded', complete(rt.state.sessions.get('sess-1'), 'done 2'))
 
   // Clear model override back to default -> must start fresh session instead of keeping stale o4-mini
   await rt.ui('member_config', { key: adaKey, model: null })
@@ -337,9 +287,7 @@ test('E2E: session-engine turnTimeoutMinutes (positive aborts via sessions.stop 
   // Next wake advances to Ben who completes normally
   await rt.wake()
   assert.equal(rt.state.sessionStarts.length, 2)
-  rt.state.sessions.get('sess-2').status = 'delivered'
-  rt.state.sessions.get('sess-2').reply = 'Ben completed.'
-  await rt.emit('session.turnEnded', { sessionId: 'sess-2' })
+  await rt.emit('session.turnEnded', complete(rt.state.sessions.get('sess-2'), 'Ben completed.'))
   assert.equal(rt.room().active, null)
 
   // 2. Unlimited timeout = 0 minutes (Ada reuses sess-1 via sessions.send)
@@ -352,9 +300,7 @@ test('E2E: session-engine turnTimeoutMinutes (positive aborts via sessions.stop 
   assert.equal(rt.state.sessionStops.length, 1, '0 timeout must not stop long-running session')
   assert.ok(rt.room().active, 'turn stays active after 45m when timeout is 0')
 
-  rt.state.sessions.get('sess-1').status = 'delivered'
-  rt.state.sessions.get('sess-1').reply = 'Long task finished.'
-  await rt.emit('session.turnEnded', { sessionId: 'sess-1' })
+  await rt.emit('session.turnEnded', complete(rt.state.sessions.get('sess-1'), 'Long task finished.'))
   assert.equal(rt.room().active, null)
 })
 
@@ -368,9 +314,7 @@ test('E2E: maxMessages emits message_limit_reached only once when handoff and qu
 
   await rt.ui('send', { text: '@all review', client: 'c1' })
   const s1 = rt.state.sessions.get('sess-1')
-  s1.status = 'delivered'
-  s1.reply = 'Need Cy to check.\n@cy please verify tests?'
-  await rt.emit('session.turnEnded', { sessionId: 'sess-1' })
+  await rt.emit('session.turnEnded', complete(s1, 'Need Cy to check.\n@cy please verify tests?'))
 
   const limitNotices = rt.room().log.filter(m => m.e === 'message_limit_reached')
   assert.equal(limitNotices.length, 1, 'should not emit duplicate message_limit_reached notices')
@@ -431,10 +375,7 @@ test('E2E: cross-host guestView strips sensitive local fields and guestAct enfor
 
   await rt.ui('send', { text: '@ada check', client: 'c1' })
   const s1 = rt.state.sessions.get('sess-1')
-  s1.status = 'delivered'
-  s1.reply = 'Checked.'
-  s1.tools = [{ name: 'read_file', status: 'ok', durationMs: 5 }]
-  await rt.emit('session.turnEnded', { sessionId: 'sess-1' })
+  await rt.emit('session.turnEnded', complete(s1, 'Checked.', [{ title: 'read_file', status: 'completed' }]))
 
   // Peer watches the room
   await rt.emit('remote.message', {

@@ -266,8 +266,10 @@ function liveTurn(ui) {
   const model = cur.model || person?.model || person?.resolvedModel?.model
   const source = person?.host !== 'local' && person?.label
   const remote = source && source !== 'local'
-  const waiting = cur.state === 'needs'
-  const statusText = waiting ? t('needs') : cur.state === 'sending' ? t('sending') : t('turnWorking')
+  const waiting = !['working','sending'].includes(cur.state)
+  const labels = {needs:'needs', queued:'inQueue', host:'waitingHost', paused:'paused', quota:'quota', sending:'sending'}
+  const resume = cur.state === 'quota' && cur.continuesAt ? ' · ' + new Date(cur.continuesAt).toLocaleString() : ''
+  const statusText = t(labels[cur.state] || 'turnWorking') + resume
   const tokensText = formatTurnTokens(cur.tokens)
   const dotState = ui.states.get(cur.tag) || (waiting ? 'waiting' : 'working')
   const sep = () => h('i', { 'aria-hidden': 'true' }, '·')
@@ -290,7 +292,7 @@ function liveTurn(ui) {
         span('ks-status__label' + (!waiting ? ' is-shimmer' : ''), statusText),
         !waiting && room.limits?.turnTimeoutMinutes === 0 && sep(),
         !waiting && room.limits?.turnTimeoutMinutes === 0 && span('ks-status__note', t('unlimited')),
-        waiting && cur.sid &&
+        cur.state === 'needs' && cur.sid &&
           button('goHandle', 'open', () => kettu.postMessage({ type: 'focus', room: room.id, token: round.token }), 'sm primary'))))
 }
 

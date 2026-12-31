@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { loadPlugin } from '@kettuai/plugin-api/testing'
+import { resolve } from 'node:path'
+import { loadPlugin } from './sdk.js'
 
 export const bots = [
   { id: 'a', handle: 'ada', name: 'Ada', description: 'database', mainSessionId: 'ada-chat' },
@@ -10,41 +11,31 @@ export const bots = [
 export function world({groups, sessionsEnabled = false, ...options} = {}) {
   const state = {
     bots: structuredClone(bots), hosts: [], status: 'running', reply: '', handoffs: [],
-    projects: [], agents: [], providers: [], settings: {}, addedProjects: [],
-    mcpServers: [], sessions: new Map(), sessionStarts: [], sessionSends: [],
-    sessionSetAgents: [], sessionStops: [], sessionTools: [], sessionError: null,
-    sessionsEnabled
+    projects: options.workspace?.projects ?? [], addedProjects: []
   }
-  const plugin = loadPlugin('.', {
+  const plugin = loadPlugin(resolve(import.meta.dirname, '..'), {
     openPages: 1,
     now: new Date(2026, 11, 25, 9, 5).getTime(),
     remoteHosts: () => state.hosts,
-    workspaceProjects: () => state.projects,
-    workspaceAgents: () => state.agents,
-    providersList: () => state.providers,
-    settingsGet: key => state.settings[key],
+    workspace: { projects: state.projects },
+    // Handoff tests have no session driver. Session tests supply sessions and
+    // turns to the official harness and handle start_session in toolsCall.
+    ...(!sessionsEnabled && {
+      sessionsList() { throw Error('Permission sessions.summary not granted') }
+    }),
     projectsAdd(input) {
       state.addedProjects.push(input)
       if (state.projectAddResult) return state.projectAddResult
       const key = 'proj-' + state.addedProjects.length
       const name = input.path.split(/[\\/]/).filter(Boolean).pop() || key
-      const proj = { key, name, path: input.path }
-      if (!state.projects.some(p => p.path === input.path)) state.projects.push(proj)
-      return { status: 'added', project: proj }
+      const proj = { projectKey: key, projectName: name, name, path: input.path }
+      if (!state.projects.some(p => p.projectPath === input.path)) {
+        state.projects.push({projectKey:key, projectName:name, projectPath:input.path})
+      }
+      return { outcome: 'added', added: true, project: proj }
     },
     toolsCall({ name, input }) {
       if (name === 'list_bots') return { text: '', data: { bots: state.bots } }
-      if (name === 'start_session') {
-        if (!state.sessionsEnabled) return { failed: true, text: 'Permission sessions.start not granted' }
-        state.sessionStarts.push(input)
-        if (state.startSessionError) {
-          const err = typeof state.startSessionError === 'function' ? state.startSessionError(input) : state.startSessionError
-          if (err) return { failed: true, text: err }
-        }
-        const sid = 'sess-' + state.sessionStarts.length
-        state.sessions.set(sid, { id: sid, ...input, status: state.status })
-        return { text: '', data: { sessionId: sid } }
-      }
       if (name === 'handoff_to_bot') {
         state.handoffs.push(input)
         if (state.refusal) return { failed: true, text: state.refusal }

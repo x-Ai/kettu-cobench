@@ -5,7 +5,7 @@ import { operations } from '../sh.kettu/ui/actions.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
-import { loadPluginFromSource } from '@kettuai/plugin-api/testing'
+import { loadPluginFromSource } from '../testing/sdk.js'
 import { language, messages, t, eventText, title } from '../sh.kettu/ui/i18n.js'
 import { markdown, highlights, recipients, atCursor, rankMentions, editingMention, clock, day, elapsed, turnStates, machineSections } from '../sh.kettu/ui/text.js'
 
@@ -26,7 +26,7 @@ test('page translations match placeholders and cover all script codes', async ()
     assert.doesNotMatch(pair[1], /\p{Script=Han}/u, key)
   }
   const keys = await inspect('Object.keys(messages)')({})
-  const nativeOnly = new Set(['quota','sent','no_groups','create_hint','read','write','switch_group',
+  const nativeOnly = new Set(['compose_quota','sent','no_groups','create_hint','read','write','switch_group',
     'group','roster','full','replyTo','method','history','missing_message','none_available','eligible',
     'remove_confirm','target','automatic','stop_confirm','invite_hint','first_hint','next','queued','host','live','incomplete'])
   for (const key of keys) if (!nativeOnly.has(key)) assert.ok(messages[key], key)
