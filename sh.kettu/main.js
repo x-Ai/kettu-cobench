@@ -1730,10 +1730,23 @@ const sessionMarker = job => '[CoBench ' + job.key + ']'
 function ownsTurn(job, turn) {
   return turn?.number > job.turnBaseline && turn.user?.startsWith(sessionMarker(job) + '\n')
 }
+function sameLatestTurn(page, turn) {
+  const current = page.turns.at(-1)
+  return page.total === turn.number && current?.number === turn.number &&
+    current.user === turn.user && current.assistant === turn.assistant &&
+    current.tools?.length === turn.tools?.length && current.toolsOmitted === turn.toolsOmitted
+}
+async function sameSessionEnd(info) {
+  const current = await kettu.call('sessions.get', info.id)
+  requireInput(current?.id === info.id, 'invalid_data')
+  return !current.archived && current.state === info.state && current.turnStartedAt == null &&
+    current.attention === info.attention && current.waiting === info.waiting &&
+    current.lastTurn?.outcome === info.lastTurn?.outcome && current.lastTurn?.endedAt === info.lastTurn?.endedAt
+}
 // sessions.read renders tool output and injected messages into assistant even
 // with toolOutput:0. Never split that transcript on blank lines or tool names.
 const sharedTurn = text => /\[(?:(?:a plugin|the user), during the turn|a message from another session)\]/.test(text)
-async function publicReply(job, turn, latest) {
+async function publicReply(job, turn, latest, info) {
   const history = turn.assistant
   requireInput(typeof history === 'string' && !sharedTurn(history), 'unverified_reply')
   if (Array.isArray(turn.tools) && !turn.tools.length && !turn.toolsOmitted && !/^\s*\[/m.test(history)) {
@@ -1749,13 +1762,15 @@ async function publicReply(job, turn, latest) {
     if (isPermissionDeniedError(err)) throw problem('session_permission')
     throw problem('unverified_reply')
   }
-  const reply = result.last_reply
-  requireInput(result.id === job.sid && !result.host_id && typeof reply === 'string' && reply.trim() &&
-    !result.reply_cut && (history === reply || history.endsWith('\n\n' + reply)), 'unverified_reply')
+  requireInput(result.id === job.sid && !result.host_id, 'unverified_reply')
+  // last_reply can already contain progress while the agent is still working.
+  if (result.status && result.status !== 'ready') return null
   const page = await readTurns(job.sid, 1)
-  const current = page.turns[0]
-  requireInput(page.total === turn.number && current?.number === turn.number &&
-    current.user === turn.user && current.assistant === history, 'unverified_reply')
+  requireInput(page.total === turn.number, 'unverified_reply')
+  if (!sameLatestTurn(page, turn) || !(await sameSessionEnd(info))) return null
+  const reply = result.last_reply
+  requireInput(typeof reply === 'string' && reply.trim() && !result.reply_cut &&
+    (history === reply || history.endsWith('\n\n' + reply)), 'unverified_reply')
   return reply
 }
 function queuedTurn(queue, job) {
@@ -1894,19 +1909,23 @@ async function pollMemberTurn({ member: b, job }) {
   // A pre-upgrade seq was not a turn number. Do not replay or guess its answer.
   requireInput(Number.isSafeInteger(job.turnBaseline) && job.turnBaseline >= 0, 'unknown_submit')
   try {
+    const queued = job.delivery === 'queued' || job.queued
+    let queueStatus
+    if (queued) {
+      const queue = await kettu.call('sessions.queue', {id:sid})
+      if (queuedTurn(queue, job)) queueStatus = queue.paused ? 'paused' : 'queued'
+    }
+    // The queue can drain between any two calls. Only use a summary sampled
+    // after observing our turn, while the same turn is still the latest.
+    const {turn, latest, shared} = queueStatus ? {} : await findMemberTurn(job)
     const info = await kettu.call('sessions.get', sid)
     requireInput(info?.id === sid, 'invalid_data')
     if (info.archived || info.state === 'closed') throw problem('no_session')
-    const queued = job.delivery === 'queued' || job.queued
-    if (queued) {
-      const queue = await kettu.call('sessions.queue', {id:sid})
-      if (queuedTurn(queue, job)) return {status:queue.paused ? 'paused' : 'queued', sid}
-    }
+    if (queueStatus) return {status:queueStatus, sid}
     const waiting = info.state === 'awaiting_permission' || info.state === 'auth_required' ||
       info.attention === 'permission' || info.waiting > 0
-    const busy = info.state === 'running' || info.state === 'starting'
+    const busy = info.state === 'running' || info.state === 'starting' || info.turnStartedAt != null
     const failed = info.state === 'failed' || info.attention === 'error'
-    const {turn, latest, shared} = await findMemberTurn(job)
     if (!turn) {
       if (shared && !busy && !waiting) throw problem('unverified_reply')
       if (job.held && !info.lastTurn && !failed) return {status:'waiting_user', sid}
@@ -1921,16 +1940,22 @@ async function pollMemberTurn({ member: b, job }) {
       return {status:queued ? 'queued' : 'running', sid, verifySince}
     }
     if (latest) {
-      if (failed) throw problem('failed')
       if (waiting) return {status:'waiting_user', sid}
       if (busy) return {status:'running', sid}
+      // A newer turn's failure or cancellation is no more conclusive than a
+      // previous turn's success. Recheck before settling even an empty reply.
+      if (!sameLatestTurn(await readTurns(sid, 1), turn) || !(await sameSessionEnd(info))) {
+        return {status:'running', sid}
+      }
+      if (failed) throw problem('failed')
       requireInput(info.state === 'ready', 'invalid_data')
       const outcome = info.lastTurn?.outcome
       if (['failed','error','limit','refusal','cancelled'].includes(outcome)) {
         throw problem(outcome === 'cancelled' ? 'cancelled' : 'failed')
       }
     }
-    const reply = await publicReply(job, turn, latest)
+    const reply = await publicReply(job, turn, latest, info)
+    if (reply === null) return {status:'running', sid}
     const text = cap(reply, 3100)
     requireInput(text, 'empty')
     const tools = sanitizeToolCalls(turn.tools).map(({name,status}) => ({name,status}))

@@ -1,4 +1,4 @@
-import { listTools, sessionCall, startSession, complete, getSession } from '../testing/sessions.js'
+import { listTools, sessionCall, startSession, complete, getSession, historyTurn } from '../testing/sessions.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import vm from 'node:vm'
@@ -616,6 +616,107 @@ async function sendWhileBusy(delivery, timeout = 0) {
   }
   return {rt, s, text:rt.state.sessionSends[0].text}
 }
+
+for (const variant of ['text','tools','empty','cancelled','failed','already running']) {
+  test('dequeue during a poll cannot settle a running turn: ' + variant, async () => {
+    const {rt,s,text} = await sendWhileBusy('queued')
+    const prior = ['cancelled','failed'].includes(variant) ? variant : 'end_turn'
+    const oldEvent = complete(s, 'previous', [], prior)
+    const tools = variant === 'tools' ? [{title:'read_file',status:'completed',output:'PRIVATE_TEST_OUTPUT'}] : []
+    const progress = variant === 'empty' ? '' : 'IN_PROGRESS'
+    const start = () => Object.assign(s, {state:'running',prompt:text,lastTurn:null,lastReply:progress})
+    if (variant === 'already running') start()
+    rt.state.readSessionHandler = ({limit}) => {
+      start()
+      const turns = [...s.turns, historyTurn(3,s.agent,text,progress,tools)].slice(-limit)
+      return {total:3,turns,moreBefore:turns[0].number > 1 ? turns[0].number : null}
+    }
+    await rt.emit('session.turnEnded', oldEvent)
+    assert.equal(rt.room().active?.phase, 'waiting')
+    assert.equal(rt.last().round.current.tag, 'ada')
+    assert.deepEqual(rt.room().active.failed, [])
+    assert.deepEqual(rt.room().log.filter(m => m.kind === 'bot').map(m => m.text), ['first'])
+    assert.equal(rt.state.sessionStarts.length, 1)
+    rt.state.readSessionHandler = null
+    const done = complete(s,'PUBLIC_FINAL',tools)
+    await rt.emit('session.turnEnded', done)
+    await rt.emit('session.activityChanged', done)
+    await rt.wake()
+    assert.deepEqual(rt.room().log.filter(m => m.kind === 'bot').map(m => m.text), ['first','PUBLIC_FINAL'])
+    assert.equal(rt.last().round.current.tag, 'ben')
+    assert.equal(rt.state.sessionStarts.length, 2)
+    assert.equal(rt.state.sessionSends.length, 1)
+    assert.equal(rt.state.handoffs.length, 0)
+    assert.doesNotMatch(JSON.stringify(rt.helpers.guestView(rt.room())), /IN_PROGRESS|PRIVATE_TEST_OUTPUT/)
+  })
+}
+
+test('a later cancellation between the history and summary reads is not applied to the matched turn', async () => {
+  const {rt,s,text} = await sendWhileBusy('queued')
+  complete(s,'previous')
+  s.prompt = text
+  const event = complete(s,'PUBLIC_FINAL')
+  rt.state.readSessionHandler = ({limit}) => {
+    const turns = structuredClone(s.turns.slice(-limit))
+    rt.state.readSessionHandler = null
+    s.prompt = 'another user'
+    complete(s,'OTHER_REPLY',[],'cancelled')
+    return {total:3,turns,moreBefore:null}
+  }
+  await rt.emit('session.turnEnded', event)
+  assert.equal(rt.room().active.phase,'waiting')
+  assert.deepEqual(rt.room().active.failed,[])
+  await rt.wake()
+  await rt.wake()
+  assert.deepEqual(rt.room().log.filter(m => m.kind === 'bot').map(m => m.text), ['first','PUBLIC_FINAL'])
+  assert.equal(rt.last().round.current.tag,'ben')
+})
+
+for (const change of ['history','state']) {
+  test('a change in ' + change + ' during confirmation defers the decision until the next event', async () => {
+    const {rt,s,text} = await sendWhileBusy('queued')
+    complete(s,'previous')
+    s.prompt = text
+    const event = complete(s,'IN_PROGRESS')
+    let reads = 0
+    rt.state.readSessionHandler = ({limit}) => {
+      if (++reads === 2) {
+        if (change === 'history') s.turns[2].assistant = 'revised progress'
+        else Object.assign(s,{state:'running',lastTurn:null})
+      }
+      const turns = structuredClone(s.turns.slice(-limit))
+      return {total:3,turns,moreBefore:turns[0].number > 1 ? turns[0].number : null}
+    }
+    await rt.emit('session.turnEnded', event)
+    assert.equal(rt.room().active.phase,'waiting')
+    assert.equal(rt.last().round.current.tag,'ada')
+    rt.state.readSessionHandler = null
+    s.turns.pop()
+    await rt.emit('session.turnEnded',complete(s,'PUBLIC_FINAL'))
+    await rt.wake()
+    assert.deepEqual(rt.room().log.filter(m => m.kind === 'bot').map(m => m.text), ['first','PUBLIC_FINAL'])
+    assert.equal(rt.last().round.current.tag,'ben')
+  })
+}
+
+test('a running get_session reply cannot complete a seemingly idle session', async () => {
+  const {rt,s,text} = await sendWhileBusy('queued')
+  complete(s,'previous')
+  s.prompt = text
+  const tools = [{title:'read_file',status:'completed',output:'PRIVATE_TEST_OUTPUT'}]
+  const event = complete(s,'IN_PROGRESS',tools)
+  rt.state.getSessionHandler = () => ({data:{id:s.id,status:'running',last_reply:'IN_PROGRESS'}})
+  await rt.emit('session.activityChanged', event)
+  assert.equal(rt.room().active.phase, 'waiting')
+  assert.equal(rt.last().round.current.tag, 'ada')
+  assert.equal(rt.state.toolCalls.filter(t => t.name === 'get_session').length, 1)
+  rt.state.getSessionHandler = null
+  s.turns.pop()
+  await rt.emit('session.turnEnded', complete(s,'PUBLIC_FINAL',tools))
+  await rt.wake()
+  assert.deepEqual(rt.room().log.filter(m => m.kind === 'bot').map(m => m.text), ['first','PUBLIC_FINAL'])
+  assert.equal(rt.last().round.current.tag, 'ben')
+})
 
 for (const delivery of ['steered','queued']) {
   test(delivery + ' inside another turn settles after restart without replay or sharing a mixed reply', async () => {
