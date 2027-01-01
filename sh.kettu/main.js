@@ -142,7 +142,7 @@ const messages = {
   automatic: ['自动选择（按职责）','Auto-pick by role'],
   stop: ['停止本轮','Stop round'],
   stop_confirm: ['停止本轮及排队的消息？已转交的任务可能仍在运行。','Stop this round and queued messages? Submitted work may still run.'],
-  invalid_mode: ['请选择有效的答复方式。','Choose a valid reply mode.'],
+  invalid_mode: ['请选择有效的回复规则。','Choose a valid reply rule.'],
   mention_only: ['本群仅在点名时答复。这条消息已记录。','Message saved. This group replies only when mentioned.'],
   only: ['仅点名时','Only when mentioned'],
   mentionPrompt: ['输入 @ 点名成员，不点名只记录消息','Mention a member with @. Otherwise this message is saved without replies.'],

@@ -2,6 +2,10 @@
 
 Multi-Bot project collaboration workbench for [Kettu](https://www.kettu.sh) — bring Bots on this and paired computers into a shared project workspace. ([简体中文](./README.zh-CN.md))
 
+![CoBench group chat, model usage and composer controls](./.kettu/screenshots/01-workbench-light.png)
+
+[Live tools](./.kettu/screenshots/02-live-groups-dark.png) · [Files and artifacts](./.kettu/screenshots/03-attachments-light.png) · [Usage details](./.kettu/screenshots/04-usage-dark.png) · [Group settings and models](./.kettu/screenshots/05-members-models-dark.png)
+
 ## What it does
 
 - **Workspace binding**: Bind a Kettu project or local directory per group (with optional per-member overrides) so local Bots work directly in the target repository.
@@ -27,7 +31,7 @@ Multi-Bot project collaboration workbench for [Kettu](https://www.kettu.sh) — 
 1. Open **CoBench** in the sidebar and click **+**, or right-click a project and choose **Open in CoBench**.
 2. Add Bots, bind a project directory, and configure roles, handles, and optional model overrides under **Members**.
 3. Use `@handle` or `@all` to address Bots, or post directly to use the group's routing rule.
-4. Change **Execution mode** and **Replies without a mention** below the message box. Both sync with group settings. Change execution mode on the computer that owns the group. Round limits, message limits and the turn timeout stay under **Members › Group settings**.
+4. Change **Execution mode** and **Reply rules** below the message box. Both sync with group settings. Change execution mode on the computer that owns the group. Round limits, message limits and the turn timeout stay under **Members › Group settings**.
 5. Control cross-host group visibility and Bot sharing under **Sharing**.
 6. Choose **More › Create session draft** to review and edit the speaker names and messages displayed in this group. On Kettu ≥ 0.1.111, **Open draft** prefills a new session without sending anything. If you already have a draft, Kettu lets you append, replace or cancel. On older versions use **Copy** and paste manually. Drafts from paired groups open locally.
 

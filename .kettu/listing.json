@@ -8,7 +8,9 @@
   "screenshots": [
     ".kettu/screenshots/01-workbench-light.png",
     ".kettu/screenshots/02-live-groups-dark.png",
-    ".kettu/screenshots/03-members-models-dark.png"
+    ".kettu/screenshots/03-attachments-light.png",
+    ".kettu/screenshots/04-usage-dark.png",
+    ".kettu/screenshots/05-members-models-dark.png"
   ],
   "locales": {
     "zh-CN": {
