@@ -3,10 +3,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { operations } from '../sh.kettu/ui/actions.js'
 import { outbox, transcript, cachedTranscript } from '../sh.kettu/ui/chat.js'
-import { audience } from '../sh.kettu/ui/compose.js'
+import { recipientWarning } from '../sh.kettu/ui/compose.js'
+import { modeOptions } from '../sh.kettu/ui/composer-menu.js'
 import { dialogContent } from '../sh.kettu/ui/dialogs.js'
 import { icon } from '../sh.kettu/ui/dom.js'
 import { language, t } from '../sh.kettu/ui/i18n.js'
+import { cacheHit, contextPanel, modelParts, speedPanel } from '../sh.kettu/ui/readings.js'
 import { infoPanel } from '../sh.kettu/ui/panel.js'
 
 const defaults = {executionMode:'work', limits:{maxRounds:3, maxMessages:10, turnTimeoutMinutes:10}}
@@ -410,6 +412,124 @@ test('chat shows both help directions, remote labels and historical names', ctx 
   assert.match(text(key(tree,'m-4')), /old@old/)
 })
 
+test('model line, quota and usage buttons follow the current window without changing the reply', ctx => {
+  const {ui,room} = page(ctx)
+  const chat = cachedTranscript(ui)
+  kettu.locale = 'zh-CN'
+  const row = {kind:'bot',id:4,at:now,tag:'ada',author:'a',text:'answer',agent:'pi',model:'gateway/codex/astra',effort:'high',
+    usage:{context:{used:222000,size:272000},quota:{used:47,label:'Daily',resetsAt:now+60000},
+      lastRequest:{input:10,output:5,cacheRead:990,cacheWrite:0}}}
+  room.log.push(row)
+  ui.data.models = {agents:[{id:'pi',name:'Pi',models:[{id:row.model,name:'gateway/Astra · ChatGPT'}]}]}
+  assert.equal(text(one(chat(),'class','model-line')),'AstraHigh· ChatGPT')
+  assert.equal(text(one(chat(),'class','tray-link tray-context')),'82%')
+  assert.match(text(one(chat(),'class','tray-link tray-quota')),/已用 47%/)
+  ui.composerPrefs = {modelLine:{order:['source','model','effort'],hidden:['effort','model'],source:'full'},indicators:['quota','cacheHit'],limits:'left'}
+  assert.equal(text(one(chat(),'class','model-line')),'gateway · ChatGPTAstra')
+  assert.equal(text(one(chat(),'class','tray-link tray-context')),'99%')
+  assert.equal(text(one(chat(),'class','tray-link tray-quota')),'剩余 53%')
+  assert.equal(one(chat(),'class','tray-link tray-context').attrs['aria-haspopup'],'dialog')
+  ui.composerPrefs = {indicators:[]}
+  assert.equal(all(chat(),'class','tray-link tray-context').length,0)
+  assert.equal(all(chat(),'class','tray-link tray-quota').length,0)
+  const model = modelParts(ui.data.models,row,{resolvedModel:{agent:'other',model:'other',effort:'low'}})
+  assert.equal(model.values.effort,'High')
+  assert.match(text(contextPanel(row.usage,model,{})),/22.2万 \/ 27.2万/)
+  assert.match(text(contextPanel(row.usage,model,{tokenUnit:'kmb'})),/222K \/ 272K/)
+  assert.equal(cacheHit({input:100,cacheRead:null}),null)
+  assert.equal(cacheHit({input:0,cacheRead:0}),null)
+  assert.equal(cacheHit({input:10,cacheRead:50,cacheWrite:40}),.5)
+})
+
+test('thread preferences expand matching groups and details in both history and live turns', ctx => {
+  const {ui,room} = page(ctx)
+  const chat = cachedTranscript(ui)
+  const tools = [{name:'read_file',status:'ok',detail:'ok'},{name:'run_test',status:'error',detail:'failed'}]
+  const row = {kind:'bot',id:12,at:now,author:'a',tag:'ada',text:'answer',thinking:'sample',tools}
+  room.log.push(row)
+  ui.data.round = {token:'round',current:{tag:'ada',state:'working',since:now,thinking:'sample',tools}}
+  const states = () => all(chat(),'class','tool-trace has-err').map(group => [group.attrs.open,
+    one(group,'class','ktrace-step is-thought').attrs.open,...all(group,'class','ktrace-step').map(step=>step.attrs.open)])
+  const closed = [false,false,false,false]
+  assert.deepEqual(states(),[closed,closed])
+  for (const [thoughtExpand,autoExpandTools,autoExpandDepth,expected] of [
+    ['expanded','none','details',[true,true,false,false]],
+    ['collapsed','failed','details',[true,false,false,true]],
+    ['collapsed','all','groups',[true,false,false,false]],
+    ['expanded','failed','groups',[true,true,false,false]],
+    ['expanded','all','full',[true,true,true,true]],
+    ['collapsed','all','details',[true,false,true,true]],
+    ['collapsed','none','details',closed]
+  ]) {
+    ui.composerPrefs = {thread:{thoughtExpand,autoExpandTools,autoExpandDepth}}
+    assert.deepEqual(states(),[expected,expected])
+  }
+  ui.composerPrefs = {thread:{autoExpandTools:'failed'}}
+  row.tools = [tools[0]]
+  const history = one(chat(),'class','tool-trace')
+  assert.equal(history.attrs.open,false)
+  ui.composerPrefs.indicators = ['quota']
+  row.text = 'edited'
+  assert.equal(one(chat(),'class','tool-trace').attrs.key,history.attrs.key)
+  ui.composerPrefs.thread.autoExpandTools = 'all'
+  assert.notEqual(one(chat(),'class','tool-trace').attrs.key,history.attrs.key)
+  row.tools = []
+  assert.equal(one(chat(),'class','tool-trace').attrs.open,false,'tool settings never expand a thought-only group')
+  row.thinking = ''
+  row.tools = [{name:'run_test',status:'error'}]
+  ui.composerPrefs.thread.autoExpandTools = 'failed'
+  assert.equal(all(chat(),'class','tool-trace has-err')[0].attrs.open,true,'the group opens even without tool output')
+})
+
+test('reading triggers ignore touch entry and dragging and keep keyboard activation', ctx => {
+  const {room,chat} = page(ctx)
+  room.log.push({kind:'bot',id:3,at:now,author:'a',tag:'ada',text:'answer',model:'model',
+    usage:{speed:{rate:42},context:{used:3,size:10},quota:{used:30}}})
+  const triggers = all(chat(),'aria-haspopup','dialog')
+  assert.equal(triggers.length,4)
+  for (const {attrs} of triggers) {
+    assert.equal(typeof attrs.onclick,'function')
+    assert.equal(typeof attrs.onpointerleave,'function')
+    assert.equal(attrs.title,undefined,'native title would overlap the panel')
+    attrs.onpointerenter({pointerType:'touch'})
+    attrs.onpointerenter({pointerType:'mouse',buttons:1})
+  }
+})
+
+test('speed popover keeps the last twelve rates, skips unknown timings and shows measured first-token waits', ctx => {
+  page(ctx)
+  const speed = {scope:'turn',rate:35,requests:57,tokens:27700,approx:false,
+    recent:Array.from({length:15},(_,i) => ({rate:i+1,tokens:100})),
+    last:{tokens:75,ms:4000,firstTokenMs:3900,generationRate:null},firstToken:{ms:136800,requests:18}}
+  const panel = speedPanel(speed)
+  const bars = one(panel,'class','kettu-speed__bars').children
+  assert.equal(bars.length,12)
+  assert.match(bars[0].attrs.title,/^4 tok\/s/)
+  assert.equal(bars.at(-1).attrs['data-on'],true)
+  assert.match(text(panel),/3.9 秒.*0.1 秒.*7.6 秒/)
+  assert.doesNotMatch(text(speedPanel({...speed,firstToken:null,last:{tokens:5,ms:200}})),/首 token|NaN|undefined/)
+})
+
+test('live resources precede finished tools, open the owning session and vanish with the active turn', ctx => {
+  const {ui,room,sent} = page(ctx)
+  const chat = cachedTranscript(ui)
+  room.log.push({id:1,kind:'owner',text:'go',at:now})
+  ui.data.round = {token:'r1',current:{tag:'ada',state:'working',agent:'pi',sid:'local-session',since:now,
+    resources:[{kind:'browser'},{kind:'terminal',label:'Build'}],tools:[{name:'read_file',status:'ok'}]}}
+  const grow = one(key(chat(),'live-turn'),'class','grow')
+  assert.deepEqual(grow.children.slice(0,3).map(node=>node.tag),['div','section','details'])
+  assert.equal(grow.children[0].attrs.class,'who')
+  assert.match(text(grow.children[1]),/正在使用 2 项.*浏览器.*Build/)
+  click(all(chat(),'class','ks-tray-btn ks-tray-btn--agent')[0])
+  assert.deepEqual(sent,[{type:'focus',room:'home',token:'r1'}])
+  click(one(chat(),'class','ks-row ks-row--head'))
+  assert.equal(all(chat(),'class','ks-row__text').length,0)
+  ui.data.round.current.resources = []
+  assert.equal(all(chat(),'data-section','live').length,0)
+  ui.data.round = null
+  assert.equal(all(chat(),'key','live-turn').length,0)
+})
+
 test('a throwing send shows a retry with the same client through queue and delivery', ctx => {
   const {ui,room,chat,sent} = page(ctx)
   assert.equal(transcript(ui,() => 'empty'), 'empty')
@@ -597,17 +717,20 @@ test('the composer and an empty chat name the default assignee and warn when it 
   room.log = [{kind:'system',id:1,at:now,e:'joined',a:{tag:'ada',host:'local'}}]
   const draw = cachedTranscript(ui)
   const hint = () => text(id(draw(),'empty').children.find(node => node.tag === 'p'))
-  const replies = result => text(audience(result,null,room))
+  const selected = () => modeOptions(room,false).find(row => row.checked).label
+  const warning = mode => recipientWarning({mode},null,room)
   assert.equal(hint(),t('firstMessageHint'))
-  assert.equal(replies({mode:'auto',tags:[]}),'回答者：自动选择')
+  assert.equal(selected(),'自动选择')
+  assert.equal(warning('auto'),null)
   room.lead = 'a'
   assert.equal(hint(),t('leadPrompt',{tag:'ada'}))
-  assert.equal(replies({mode:'auto',tags:[]}),'回答者：默认接单 · @ada')
-  assert.equal(replies({mode:'mention',tags:['ada']}),'回答者：@ada')
+  assert.equal(selected(),'默认接单 · @ada')
+  assert.equal(warning('auto'),null)
   room.people = [{...ada,state:'gone'}]
-  assert.equal(replies({mode:'auto',tags:[]}),'回答者：默认接单 · @ada · 不可用')
+  assert.equal(text(warning('auto')),'默认接单 · @ada · 不可用')
+  assert.equal(warning('mention'),null)
   room.lead = 'missing'
-  assert.equal(replies({mode:'auto',tags:[]}),'回答者：自动选择')
+  assert.equal(selected(),'自动选择')
 })
 
 test('a group of another computer keeps avatars read-only, invites from its own computer and says why it is away',ctx => {

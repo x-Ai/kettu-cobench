@@ -27,11 +27,19 @@ Multi-Bot project collaboration workbench for [Kettu](https://www.kettu.sh) — 
 1. Open **CoBench** in the sidebar and click **+**, or right-click a project and choose **Open in CoBench**.
 2. Add Bots, bind a project directory, and configure roles, handles, and optional model overrides under **Members**.
 3. Use `@handle` or `@all` to address Bots, or post directly to use the group's routing rule.
-4. Set execution mode (`Work` / `Discuss`), round/message limits, and per-turn timeout under **Members › Group settings**.
+4. Change **Execution mode** and **Replies without a mention** below the message box. Both sync with group settings. Change execution mode on the computer that owns the group. Round limits, message limits and the turn timeout stay under **Members › Group settings**.
 5. Control cross-host group visibility and Bot sharing under **Sharing**.
 6. Choose **More › Create session draft** to review and edit the speaker names and messages displayed in this group. On Kettu ≥ 0.1.111, **Open draft** prefills a new session without sending anything. If you already have a draft, Kettu lets you append, replace or cancel. On older versions use **Copy** and paste manually. Drafts from paired groups open locally.
 
 Hover over either edge of the messages and drag to resize both the conversation and the composer. Drag the top edge of the composer to adjust its height. Double-click a handle or press Home to restore standard width or automatic height. You can also Tab to a handle and use the arrow keys, holding Shift for larger steps. CoBench saves these sizes locally across groups.
+
+In a local group, use **+** to choose project files, photos or folders, paste a path, reference a Kettu artifact or insert a command. Press `⌘U` or `Ctrl+U` for files, type `@` for members and files, or type `/` for commands. The whole group sees paths, artifact links and command text when you send. CoBench does not upload files or expand commands. Recipients need access to the referenced items. Browser capture is disabled because groups have no associated browser tab.
+
+The model appears beside the Bot's name. Hover over output speed to see recent requests and time to first token, or over usage for context, cache hits and quota details. Move into the panel to interact with it. It closes when the pointer leaves both areas. Keyboard and touch activation also work.
+
+Hosts with the APIs in [Kettu PR #14987](https://github.com/KettuAI/Kettu/pull/14987) follow the current window's model line, indicators, token unit and quota display settings. Thought and tool sections follow Kettu's expansion defaults, including failed tools only and the expansion depth. Manual toggles survive ordinary progress updates. Kettu 0.2.4 starts these sections collapsed, uses the default layout and shows available turn totals and cached quota. CoBench does not estimate missing readings for older replies.
+
+Live calls appear between the local Bot's name and its tool history. **Go to take over** opens the original session, where Kettu handles control. Each entry disappears when the call ends. Session identifiers, usage snapshots and live activity stay on the local computer.
 
 ## Permissions
 
@@ -42,7 +50,9 @@ Hover over either edge of the messages and drag to resize both the conversation 
 | `models.ask` | Pick matching members by role via Kettu's lightweight model when unmentioned. |
 | `background` | Advance rounds, poll replies, renew remote job TTLs, and clean up expired tickets. |
 | `tools` | Register `group_help` so authorized Bots can ask group teammates from personal chats. |
-| `workspace.read`, `projects.paths`, `projects.add` | Read projects, agents, and MCP lists; resolve project paths; register a directory as a Kettu project. |
+| `workspace.read`, `projects.paths`, `projects.add` | List projects, agents, MCP servers, artifacts and commands, resolve project paths and register a directory as a Kettu project. |
+| `files.read` | The picker calls `files.list` for names and paths in the selected project folder. It does not read file contents. |
+| `usage.read` | Read cached plan limits and turn totals, plus context, cache and speed readings on hosts with the session usage API. Usage snapshots are saved with local Bot replies. |
 | `providers.read` | Read enabled providers and model catalogs for per-member model selection. |
 | `sessions.summary`, `sessions.start`, `sessions.control`, `sessions.content` | Run/reuse local sessions in the bound directory, switch models/agents, read replies and tool summaries, and stop turns. If session access is unavailable before submission, CoBench can use `handoff_to_bot`. A submitted task is never replayed to recover a missing reply. |
 
@@ -70,6 +80,8 @@ For type checks, run `npm ci` followed by `npm run typecheck`. The checks fetch 
 The default is v0.2.3. These tests simulate session and paired-host behavior. Check real permissions, upgrades and paired devices in Kettu before release.
 
 ## Acknowledgements
+
+The composer reuses styles from `chat-composer.tsx` and `styles/affect/composer.css` in [Kettu v0.2.1](https://github.com/KettuAI/Kettu/tree/v0.2.1/src/renderer/src), with the add menu and artifact references adapted to the plugin API. © 2026 Amigoer, AGPL-3.0-only.
 
 The resize grips reuse sizing, live preview functions and CSS from [Kettu v0.2.4](https://github.com/KettuAI/Kettu/tree/v0.2.4/src/renderer/src), with event handling and storage adapted for custom views. © 2026 Amigoer, AGPL-3.0-only.
 

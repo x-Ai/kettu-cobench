@@ -8,6 +8,27 @@
     { key: 'proj-edge', name: 'edge-gateway', path: '/workspace/edge-gateway' }
   ]
 
+  const legacy = new URLSearchParams(location.search).has('legacy')
+  const composerListeners = new Set()
+  const composerPrefs = {
+    modelLine:{order:['model','effort','source'],hidden:[],source:'nearest'},
+    indicators:['context','quota','reset','cacheHit'], tokenUnit:'locale',
+    thread:{thoughtExpand:'collapsed',autoExpandTools:'none',autoExpandDepth:'details'}
+  }
+  const sampleReadings = legacy ? {
+    model:'gpt-5.4', agent:'codex', effort:'medium',
+    usage:{turn:{input:3000,output:513,thought:0,cacheRead:300,cacheWrite:0,requestCount:1}}
+  } : {
+    agent:'pi', model:'magpie/codex/gpt-6.3-astra', effort:'xhigh',
+    usage: {
+      speed: {rate:35, approx:false, scope:'turn', requests:57, tokens:27700,
+        recent:[26,12,9,13,20,14,46,11,27,12,36,19].map(rate => ({rate,tokens:rate * 4})),
+        last:{tokens:75,ms:4000,firstTokenMs:3900,generationRate:null},firstToken:{ms:136800,requests:18}},
+      context:{used:222000,size:272000},
+      tokens:{total:37774,input:9375,output:274,cacheRead:28125,cacheWrite:0},
+      lastRequest:{input:2220,output:79,cacheRead:219780,cacheWrite:0}
+    }
+  }
   const models = {
     providers: [],
     agents: [
@@ -48,6 +69,7 @@
         harness: 'Pi',
         state: 'ready',
         models: [
+          { id:'magpie/codex/gpt-6.3-astra',name:'magpie/GPT-6.3 Astra · ChatGPT',efforts:['high','xhigh'] },
           { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', efforts: ['low', 'medium', 'high'] },
           { id: 'deepseek-v3', name: 'DeepSeek V3', efforts: ['low', 'high'] }
         ]
@@ -174,6 +196,7 @@
             tag: 'ada',
             who: 'Ada',
             model: 'claude-sonnet-4-6',
+            usage: {quota:{label:'5-hour',used:47,resetsAt:Date.now()+7200000}},
             sid: 'sess-ada-01',
             thinking: '先检索 webhook 回调入口与订单状态机写入逻辑，确认目前是否缺少数据库级唯一约束，再设计最小改动且兼容重试的事务方案。',
             text: '已定位 `src/payments/webhook.ts`：当前实现先查状态再写入，并发回调会同时穿过前置判断。\n\n1. **唯一幂等索引**：为 `payment_events(merchant_id, trade_no)` 建唯一约束，入口执行 `INSERT ... ON CONFLICT DO NOTHING`。\n2. **单事务迁移**：仅插入成功时推进订单状态并写账务流水，重复回调直接返回 `200 OK`。\n\n```ts\nconst inserted = await tx.insertIdempotencyKey(merchantId, tradeNo)\nif (!inserted) return { status: \'duplicate\', ack: true }\nawait tx.transitionOrder(orderId, \'PAID\')\n```',
@@ -189,13 +212,14 @@
             at: mins(19),
             tag: 'ben',
             who: 'Ben',
-            model: 'gpt-5.4',
+            ...sampleReadings,
             sid: 'sess-ben-02',
             re: { kind: 'back', tag: 'ada' },
             thinking: '核对 Ada 的方案在事务回滚、部分超时场景下的幂等键语义，并补写 20 并发重放单测跑一遍完整回归。',
             text: '方案边界清晰。已补齐 20 并发重放与回滚用例，本地回归 `14/14` 全部通过：\n\n- 幂等写入与状态迁移处于同一事务，写流水失败会自动回滚，不会误吞后续重试。\n- 建议同步记录 `duplicate_webhook_total` 指标，方便 `@cy` 在灰度期观测重复回调比例。',
             tools: [
               { name: 'read_file', status: 'ok', durationMs: 28, detail: 'test/payments/webhook.test.ts' },
+              { name: 'run_test', status: 'error', durationMs: 92, detail: 'Initial run · duplicate callback' },
               { name: 'run_test', status: 'ok', durationMs: 318, detail: '14/14 passed (20x replay)' }
             ]
           },
@@ -429,8 +453,9 @@
           state: 'working',
           since: Date.now() - 42000,
           tokens: 14800,
-          model: 'gpt-5.4',
+          ...sampleReadings, sid:'sess-ben-live',
           thinking: '正在验证 20 并发回调重放测试在数据库唯一索引冲突时的事务回滚行为，准备整理指标改动建议。',
+          resources:[{kind:'browser'},{kind:'terminal',label:'共作台预览'}],
           tools: [
             { name: 'read_file', status: 'ok', durationMs: 26, detail: 'src/payments/webhook.ts' },
             { name: 'run_test', status: 'ok', durationMs: 318, detail: 'test/payments/webhook.test.ts' }
@@ -453,6 +478,16 @@
     const room = rooms[cmd.room || activeId]
 
     switch (cmd.type) {
+      case 'composer_items': {
+        const paths = cmd.path === 'src' ? [{path:'src/checkout.ts',kind:'file'}] : [
+          {path:'src',kind:'folder'}, {path:'README.md',kind:'file'}, {path:'checkout.png',kind:'file'}
+        ]
+        const items = cmd.source === 'paths' ? paths : cmd.source === 'commands' ? [
+          {name:'review'}, {name:'test'}
+        ] : [{id:'art_01JYE000000000000000000000',title:'结算页设计稿',project:room.project?.name,type:'web'}]
+        setTimeout(() => emitMessage({composerItems:{room:cmd.room,request:cmd.request,items}}), 60)
+        return
+      }
       case 'draft':
         // The standalone preview has no Kettu composer.
         emitMessage({error:{code:'draft_unavailable'}})
@@ -529,8 +564,11 @@
         return
       case 'mode':
         if (room) {
-          room.replyMode = cmd.mode
-          room.lead = null
+          if (cmd.mode === 'lead') room.lead = cmd.key
+          else {
+            room.replyMode = cmd.mode
+            room.lead = null
+          }
         }
         setTimeout(() => pushState({ done: 'mode' }), 60)
         return
@@ -707,6 +745,12 @@
   }
 
   window.kettu = {
+    ...(legacy ? {} : {composer: {...composerPrefs,limits:'used'},
+      onComposer(fn) {
+        composerListeners.add(fn)
+        return () => composerListeners.delete(fn)
+      }
+    }),
     theme: currentTheme,
     locale: currentLocale,
     onTheme(fn) {
@@ -730,6 +774,10 @@
     setTheme,
     setLocale,
     setScenario: applyScenario,
+    setComposer(value) {
+      window.kettu.composer = {...window.kettu.composer,...value}
+      for (const fn of composerListeners) fn(window.kettu.composer)
+    },
     getState: () => ({ theme: currentTheme, locale: currentLocale, scenario: currentScenario })
   }
 })()

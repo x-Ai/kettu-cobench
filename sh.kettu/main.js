@@ -1067,7 +1067,7 @@ function viewRound(r) {
     token: a.token, route, selecting: a.phase === 'routing',
     current: a.job ? { tag: a.job.tag, state, since: a.since, ...(a.job.sid && {sid:a.job.sid}),
       ...(a.job.continuesAt && {continuesAt:a.job.continuesAt}),
-      ...(a.job.resolvedModel && {model:a.job.resolvedModel}) } : null,
+      ...(a.job.resolvedModel && {model:a.job.resolvedModel}), ...turnProgress.get(a.job) } : null,
     queue: a.queue.map(j => j.tag), done: a.done || [], failed: a.failed || [],
     waiting: r.pending.length
   }
@@ -1418,14 +1418,14 @@ function guestGroups() {
 function guestView(r) {
   const {log, project, workspace, effectiveWorkspace, ...room} = viewRoom(r), round = viewRound(r)
   if (round?.current) {
-    delete round.current.sid
-    delete round.current.model
+    const {tag, state, since, continuesAt} = round.current
+    round.current = {tag, state, since, ...(continuesAt && {continuesAt})}
   }
   room.avatar = plain(room.avatar)
   Object.assign(room, {projectName:project?.name || '', hasProject:!!project})
   room.people = room.people.map(({originalAvatar, customized, workspace: _w, resolvedWorkspace: _rw, resolvedModel: _rm, sessionBinding: _sb, ...b}) =>
     ({...b, avatar:b.avatar?.kind === 'photo' ? originalAvatar ?? null : b.avatar}))
-  return {room, round, log:log.map(({sid, native, workspace: _mw, ...m}) => m)}
+  return {room, round, log:log.map(({sid, native, workspace: _mw, usage, agent, effort, ...m}) => m)}
 }
 // One message between computers holds 256 KB. A transcript drops old tool traces first,
 // then gives up its oldest rows; the list for invitations gives up its last ones.
@@ -1576,7 +1576,7 @@ function pageSnapshot(msg) {
   msg.warning ||= {code:'page_compact',a:{}}
   msg.groups = msg.groups.map(g => ({...g, avatar:plain(g.avatar),
     last:g.last && {...g.last, text:clip(g.last.text,240)}}))
-  msg.room.log = msg.room.log.map(({tools,thinking,...row}) => row)
+  msg.room.log = msg.room.log.map(({tools,thinking,usage,...row}) => row)
   if (fits()) return msg
   msg.bots = fit(msg.bots,true)
   if (msg.far) msg.far.bots = fit(msg.far.bots,true)
@@ -1981,6 +1981,88 @@ async function findMemberTurn(job) {
   } while (before)
   return {}
 }
+// Live readings belong to this attempt. They are never persisted in the queue or sent to peers.
+const turnProgress = new WeakMap(), turnSummaries = new WeakMap(), pollAgain = new WeakSet()
+// Keep only a resource name or a tool category. Arguments, commands and output stay in Kettu.
+function liveSteps(turn, {activity, background}) {
+  const tools = Array.isArray(turn.tools) ? turn.tools : []
+  const finished = tools.filter(t => ['completed','failed','cancelled'].includes(t.status))
+  const active = tools.filter(t => ['pending','in_progress'].includes(t.status))
+  if (activity && !tools.some(t => t.id === activity.entry)) active.push(activity)
+  const surfaces = new Map()
+  const add = (key, item) => {
+    if (!surfaces.has(key) || item.label) surfaces.set(key,item)
+  }
+  // An activity can arrive before its tool entry. Completed entries always win.
+  for (const item of active) {
+    const title = cap(item.title || item.name,120)
+    let kind = title.match(/^(?:(?:mcp|kettu|functions)[_.:/-]+)*(browser|computer|terminal|device|playwright)(?:[_.:\s-]|$)/i)?.[1]?.toLowerCase()
+    if (kind === 'playwright' || /^(?:打开网页|网页|浏览器|读取网页|等待网页|在网页|点击网页)/.test(title)) kind = 'browser'
+    if (/^(?:在终端|读取终端|等待终端|停止终端|终端)/.test(title)) kind = 'terminal'
+    if (/^(?:在设备|读取设备|设备截图|打开设备)/.test(title)) kind = 'device'
+    if (/^(?:在应用中|读取窗口|按快捷键|操作电脑)/.test(title)) kind = 'computer'
+    if (!kind) {
+      const category = item.kind === 'fetch' ? 'network' :
+        ['read','edit','delete','move','search','execute'].includes(item.kind) ? item.kind : 'other'
+      const label = /^[\w.-]+_[\w.-]+$/.test(title) ? title : ''
+      const key = 'tool:' + (label || category)
+      const previous = surfaces.get(key)
+      if (previous) previous.count++
+      else add(key,{kind:'tool',category,count:1,...(label && {label})})
+      continue
+    }
+    let label = '', key = kind
+    if (kind === 'terminal' || kind === 'device') {
+      try {
+        const args = JSON.parse(item.input)
+        label = cap(kind === 'terminal' ? args.name : args.deviceName,60)
+        key += ':' + (cap(args.terminalId || args.deviceId,100) || label)
+      } catch { /* Kettu can omit, abbreviate or redact arguments. */ }
+    }
+    add(key, label ? {kind,label} : {kind})
+  }
+  if (background) {
+    for (const kind of ['commands','subagents','monitors','workflows','scheduled']) {
+      const count = background[kind]
+      if (Number.isSafeInteger(count) && count > 0) add(kind,{kind,count})
+    }
+    if (background.other) add('background',{kind:'background'})
+  }
+  const resources = [...surfaces.values()].slice(0,8)
+  const trace = sanitizeToolCalls(finished).map(({name,status}) => ({name,status}))
+  return {...(resources.length && {resources}), ...(trace.length && {tools:trace})}
+}
+let sessionUsageAvailable = true
+async function sessionReadings(job, info) {
+  // KettuAI/Kettu#14987. Older hosts can still supply limits and a turn summary.
+  const read = /** @type {(name:'sessions.usage', id:string) => Promise<any>} */ (kettu.call.bind(kettu))
+  const [sample, limits] = await Promise.allSettled([
+    sessionUsageAvailable ? withTimeout(Promise.resolve().then(() => read('sessions.usage', info.id)), 1200) : null,
+    info.agent ? withTimeout(Promise.resolve().then(() => kettu.call('usage.limits.list', {agentId:info.agent})), 1200) : null
+  ])
+  if (sample.status === 'rejected' && (sample.reason?.code === 'unknown_function' ||
+      /No host function|(?:unknown|no such|unsupported) (?:host |plugin )?(?:call|method|api)|sessions\.usage.*not (?:supported|available)/i.test(sample.reason?.message))) {
+    sessionUsageAvailable = false
+  }
+  const usage = {}
+  const reading = sample.status === 'fulfilled' && sample.value
+  if (reading) {
+    for (const key of ['speed','context','tokens','lastRequest']) {
+      if (reading[key]) usage[key] = reading[key]
+    }
+  }
+  const summary = turnSummaries.get(job)
+  if (summary && !usage.tokens && info.lastTurn && summary.endedAt === info.lastTurn.endedAt) usage.turn = summary.counts
+  const account = limits.status === 'fulfilled' && limits.value?.accounts?.find(a => a.agentId === info.agent)
+  const window = account?.windows?.filter(w => Number.isFinite(w.usedPercent) && !w.extraUsage &&
+    (!w.resetsAt || w.resetsAt > now()) && (!w.models?.length || w.models.includes(info.model)))
+    .sort((a,b) => b.usedPercent - a.usedPercent)[0]
+  if (window) usage.quota = {label:cap(window.label,60), used:window.usedPercent, resetsAt:window.resetsAt}
+  return {
+    ...(info.agent && {agent:cap(info.agent,80)}), ...(info.effort && {effort:cap(info.effort,40)}),
+    ...(info.model && {model:cap(info.model,160)}), ...(Object.keys(usage).length && {usage})
+  }
+}
 async function pollMemberTurn({ member: b, job }) {
   if (job.driver !== 'session') return result(b.id, job.request, true)
   const sid = job.sid
@@ -2018,8 +2100,11 @@ async function pollMemberTurn({ member: b, job }) {
       return {status:queued ? 'queued' : 'running', sid, verifySince}
     }
     if (latest) {
-      if (waiting) return {status:'waiting_user', sid}
-      if (busy) return {status:'running', sid}
+      if (waiting || busy) {
+        const readings = await sessionReadings(job, info).catch(() => ({}))
+        const progress = {...readings, ...liveSteps(turn,info)}
+        return {status:waiting ? 'waiting_user' : 'running', sid, progress}
+      }
       // A newer turn's failure or cancellation is no more conclusive than a
       // previous turn's success. Recheck before settling even an empty reply.
       if (!sameLatestTurn(await readTurns(sid, 1), turn) || !(await sameSessionEnd(info))) {
@@ -2039,7 +2124,11 @@ async function pollMemberTurn({ member: b, job }) {
     const tools = sanitizeToolCalls(turn.tools).map(({name,status}) => ({name,status}))
     const model = cap((latest && info.model) || job.resolvedModel, 160)
     const cut = reply.trim().length > text.length
-    return { status:'delivered', sid, text:text + (cut ? '…' : ''), ...(cut && {cut}),
+    const reading = latest ? await sessionReadings(job, info).catch(() => ({})) : {}
+    // Session counters belong to the latest turn. A new send during the optional read
+    // must not attach its counters to a reply we have already verified.
+    if ('usage' in reading && !await sameSessionEnd(info).catch(() => false)) delete reading.usage
+    return { status:'delivered', sid, text:text + (cut ? '…' : ''), ...(cut && {cut}), ...reading,
       ...(tools.length && {tools}), ...(model && {model}),
       resolvedCwd:(latest && safeWorkspacePath(info.projectPath ?? info.project)) || job.resolvedCwd }
   } catch (err) {
@@ -2187,6 +2276,12 @@ function received(r,data){
   say(r,b.name,text,b.tag)
   const message = r.log.at(-1)
   if (b.host === SELF && data.sid) message.sid = data.sid
+  if (b.host === SELF && j.driver === 'session') {
+    const binding = b.sessionBinding
+    if (data.usage) message.usage = data.usage
+    if (data.agent || binding?.agent) message.agent = data.agent || binding.agent
+    if (data.effort || binding?.effort) message.effort = data.effort || binding.effort
+  }
   if (data.cut) message.cut = true
   if (typeof data.model === 'string' && data.model) message.model = clip(data.model, 160)
   else if (j.resolvedModel) message.model = clip(j.resolvedModel, 160)
@@ -2311,8 +2406,16 @@ function work(r,b,submit) {
       delete j.retrySubmit
       received(r,{status:value?.status || 'running'})
     } else if (local) received(r,value)
+    const changed = !submit && local && j.driver === 'session' &&
+      JSON.stringify(turnProgress.get(j)) !== JSON.stringify(value?.progress)
+    if (changed) {
+      if (value?.progress) turnProgress.set(j, value.progress)
+      else turnProgress.delete(j)
+    }
     if (previousSession !== j.sid || previousWork !== j.workSid || previousCheck !== j.verifySince ||
         r.note !== prev || r.active?.phase !== 'waiting') await commit()
+    else if (changed && !db.remote && currentRoom() === r) await publish()
+    if (pollAgain.delete(j) && r.active?.job === j) return advance(r)
   })
 }
 async function advance(r){
@@ -2455,7 +2558,14 @@ function handleSessionEvent(event) {
   return enqueue(() => {
     const r = db.rooms.find(room => room.active?.phase === 'waiting' &&
       room.active.job?.driver === 'session' && room.active.job.sid === sid)
-    if (r) return advance(r)
+    if (!r) return
+    if (inFlight.has(r.active.job)) pollAgain.add(r.active.job)
+    if (event.usage) {
+      const {inputTokens:input, outputTokens:output, reasoningTokens:thought, cacheReadTokens:cacheRead, cacheWriteTokens:cacheWrite, requestCount} = event.usage
+      const endedAt = event.session?.lastTurn?.endedAt
+      if (Number.isFinite(endedAt)) turnSummaries.set(r.active.job, {endedAt,counts:{input,output,thought,cacheRead,cacheWrite,requestCount}})
+    }
+    return advance(r)
   }).catch(() => {})
 }
 kettu.on('session.turnEnded', handleSessionEvent)
@@ -2916,6 +3026,37 @@ function roomLayout(value) {
   return {width, height}
 }
 
+// Lookups stay in the requesting frame. Never send a local catalog or a path
+// lookup to a peer, or accept a project supplied by the page.
+async function composerItems(r, m, frame) {
+  if (!Number.isSafeInteger(m.request)) return
+  const reply = {request:m.request, room:m.room}
+  try {
+    requireInput(r.id && !db.remote && m.room === r.id,'switched')
+    const cursor = typeof m.cursor === 'string' ? m.cursor : null
+    if (m.source === 'commands') {
+      const {commands} = await withTimeout(kettu.call('workspace.commands'))
+      reply.items = commands.map(c => ({name:c.name, plugin:c.plugin}))
+    } else if (m.source === 'artifacts') {
+      const page = await withTimeout(kettu.call('workspace.artifacts',{limit:100,cursor}))
+      reply.items = page.artifacts.map(a => ({id:a.id,title:a.title,project:a.projectName,type:a.type}))
+      reply.cursor = page.nextCursor
+    } else if (m.source === 'paths') {
+      const project = r.project?.key || workspaceProjects.find(p => p.path && p.path === r.workspace)?.key
+      requireInput(project,'missing_project')
+      const path = m.path || ''
+      requireInput(typeof path === 'string' && path.length <= 1800 && !/^(?:[\\/]|[a-z]:)|(?:^|[\\/])\.\.(?:$|[\\/])|[\0\r\n]/i.test(path),'invalid_workspace')
+      const page = await withTimeout(kettu.call('files.list',{project,...(path && {path}),limit:200,cursor}))
+      reply.items = page.entries.filter(e => e.kind === 'file' || e.kind === 'folder')
+        .map(e => ({path:e.path,kind:e.kind}))
+      reply.cursor = page.nextCursor
+    } else return
+  } catch (error) {
+    reply.error = error.problem?.code || 'itemsUnavailable'
+  }
+  return kettu.call('ui.postMessage',{composerItems:reply},{frame})
+}
+
 async function ui({view,message:m,frame}){
   if(view!=='room'||!m)return
   if (m.type === 'resize') {
@@ -2926,6 +3067,7 @@ async function ui({view,message:m,frame}){
     return
   }
   const r=currentRoom()
+  if (m.type === 'composer_items') return composerItems(r,m,frame)
   if (m.type === 'send') {
     const client = cap(m.client, 80)
     requireInput(client, 'invalid_client')

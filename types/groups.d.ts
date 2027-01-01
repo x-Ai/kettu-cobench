@@ -106,8 +106,44 @@ export interface MessageFields {
   tag: string
 }
 
+export interface TokenReading {
+  input: number | null
+  output: number | null
+  cacheRead: number | null
+  cacheWrite: number | null
+}
+
+/** Local snapshots only. No session usage or live progress in paired-host messages. */
+export interface BotUsage {
+  context?: { used: number; size: number | null }
+  tokens?: TokenReading & { total: number | null }
+  lastRequest?: TokenReading
+  turn?: TokenReading & { thought: number; requestCount: number | null }
+  quota?: { label: string; used: number; resetsAt: number | null }
+  speed?: {
+    rate: number
+    approx: boolean
+    scope: 'turn' | 'last'
+    requests: number
+    tokens: number
+    recent: { rate: number; tokens: number | null }[]
+    last: { tokens: number; ms: number; firstTokenMs: number | null; generationRate: number | null }
+    firstToken: { ms: number; requests: number } | null
+  }
+}
+
+export interface LiveResource {
+  kind: 'browser' | 'terminal' | 'computer' | 'device' | 'tool' | 'commands' | 'subagents' | 'monitors' | 'workflows' | 'scheduled' | 'background'
+  label?: string
+  count?: number
+  category?: string
+}
+
 export interface BotMessage extends MessageFields {
   kind: 'bot'
+  agent?: string
+  effort?: string
+  usage?: BotUsage
   sid?: string
   cut?: boolean
   replyTo?: number
@@ -276,6 +312,7 @@ export interface RoomOptions {
 }
 
 export type UiCommand = { opId?: string; room?: string } & (
+  | { type: 'composer_items'; room: string; request: number; source: 'paths' | 'commands' | 'artifacts'; path?: string; cursor?: string }
   | { type: 'resize'; width: number | null; height: number | null }
   | { type: 'open' | 'scan' | 'sync' | 'refresh_catalog'; room?: string }
   | { type: 'pick'; id: string }

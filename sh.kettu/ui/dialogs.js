@@ -1,3 +1,4 @@
+import { pickerBody } from './composer-items.js'
 import { avatarEditor } from './avatars.js'
 import { botAvatar } from './bot-avatar.js'
 import { t, reason, title, computer } from './i18n.js'
@@ -178,7 +179,10 @@ export function dialogContent(ui) {
   let body
   let footer = [button('done',null,closeDialog,'primary')]
   const cancel = button('cancel',null,closeDialog)
-  if (type === 'memberAvatar' || type === 'groupAvatar') {
+  if (dialog.picker) {
+    body = pickerBody(ui)
+    footer = [cancel]
+  } else if (type === 'memberAvatar' || type === 'groupAvatar') {
     const editor = avatarEditor(ui,run)
     body = editor.body
     footer = editor.footer

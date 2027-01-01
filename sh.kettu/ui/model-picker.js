@@ -168,7 +168,7 @@ function formatChannel(seg) {
   return seg
 }
 
-function parseModelDisplay(m, fallbackGroup = '') {
+export function parseModelDisplay(m, fallbackGroup = '') {
   const id = typeof m === 'string' ? m : (m?.id || '')
   const rawName = (typeof m === 'object' && m?.name) ? m.name : id
   const parts = id.split('/').filter(Boolean)
@@ -220,7 +220,7 @@ function parseModelDisplay(m, fallbackGroup = '') {
   }
 }
 
-function formatEffortLabel(level) {
+export function formatEffortLabel(level) {
   if (!level) return t('effortDefault')
   const map = {
     minimal: 'Minimal',
@@ -263,7 +263,7 @@ function modelVendorKey(id, name, harness) {
   return 'neutral'
 }
 
-function harnessMark(agent, size = 18) {
+export function harnessMark(agent, size = 18) {
   const kind = harnessKey(agent)
   if (kind === 'pi') {
     return h('svg', { viewBox: '106 106 588 588', width: size, height: size, 'aria-hidden': 'true' },
@@ -332,7 +332,7 @@ function harnessMark(agent, size = 18) {
     h('path', { d: 'M10.8 9.2l3 1.5M10.8 15.2l3-1.6', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round' }))
 }
 
-function modelVendorMark(id, name, harness, size = 18) {
+export function modelVendorMark(id, name, harness, size = 18) {
   const kind = modelVendorKey(id, name, harness)
   if (kind === 'gemini') {
     const gid = nextSvgId('gem')

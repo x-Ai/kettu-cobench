@@ -1,3 +1,4 @@
+import { botReadings } from './readings.js'
 import { botAvatar } from './bot-avatar.js'
 import { ACK_MS } from './actions.js'
 import { turnDots } from './turn-dots.js'
@@ -154,9 +155,15 @@ function copyButton(text) {
     span('ktrace-copy-ok', icon('check', 13)))
 }
 
-function processTrace(m) {
+// Kettu's session/entries/use-opened.ts opens the group if any matching step is present.
+// Key by the expansion preferences and turn, so progress redraws preserve manual toggles.
+function processTrace(m, thread, token = '') {
   const steps = buildTraceSteps(m)
   if (!steps.length) return null
+  const {thoughtExpand = 'collapsed', autoExpandTools = 'none', autoExpandDepth = 'details'} = thread || {}
+  const matches = step => step.kind === 'thought' ? thoughtExpand === 'expanded' :
+    autoExpandTools === 'all' || (autoExpandTools === 'failed' && step.status === 'error')
+  const key = JSON.stringify(['trace',token,m.tag,m.since,thoughtExpand,autoExpandTools,autoExpandDepth])
   const errCount = steps.filter(s => s.status === 'error').length
   // Up to 3 distinct icons matching Kettu's stacked group tiles (latest steps prioritized).
   const stackIcons = []
@@ -173,7 +180,7 @@ function processTrace(m) {
     ? headlineStep.verb + ' ' + headlineStep.preview
     : headlineStep.verb
 
-  return h('details', { class: 'tool-trace' + (errCount ? ' has-err' : '') },
+  return h('details', { key, open:steps.some(matches), class: 'tool-trace' + (errCount ? ' has-err' : '') },
     h('summary', { class: 'ktrace-head' },
       span('ktrace-chev', icon('chevron', 14)),
       span('ktrace-stack', stackIcons.map(glyph =>
@@ -201,7 +208,10 @@ function processTrace(m) {
           box('ktrace-step', box('ktrace-row', row)))
       }
       return h('div', { key: step.key, class: 'ktrace-item', 'data-status': step.status },
-        h('details', { class: 'ktrace-step' + (step.kind === 'thought' ? ' is-thought' : ''), 'data-status': step.status },
+        h('details', {
+          class: 'ktrace-step' + (step.kind === 'thought' ? ' is-thought' : ''), 'data-status': step.status,
+          open: matches(step) && (step.kind === 'thought' || autoExpandDepth !== 'groups')
+        },
           h('summary', { class: 'ktrace-row' }, row),
           box('ktrace-sections',
             step.kind === 'thought'
@@ -227,11 +237,11 @@ function reply(ui, m, person, tags, key, state) {
     box('grow',
       m.re && box('thread',icon('reply',13),span('',prose(highlights(t(m.re.kind, m.re),tags)))),
       box('who',h('b',{},name),span('','@' + m.tag),
-        m.model && span('badge clip',m.model),
+        botReadings(ui, m, person),
         remote && span('badge',icon('monitor',12),span('clip',source)),
         m.cut && span('badge',t('cut')),
         h('time',{},clock(m.at))),
-      processTrace(m),
+      processTrace(m,ui.composerPrefs?.thread),
       box('prose',prose(markdown(m.text,tags))),
       person && box('tools',
         button('reply','at',() => ui.mention(person.tag),'sm'))))
@@ -252,6 +262,36 @@ function empty(ui, room) {
     none && box('steps',t('steps')))
 }
 
+function liveResources(ui, cur, token) {
+  if (!cur.resources?.length) return null
+  const slot = cur.agent || ui.data.room.people.find(b => b.tag === cur.tag)?.resolvedModel?.agent
+  const agent = ui.data.models?.agents?.find(a => a.id === slot)?.name || slot || cur.tag
+  const names = {browser:'usingBrowser',terminal:'usingTerminal',computer:'usingComputer',device:'usingDevice',
+    commands:'liveCommands',subagents:'liveAgents',monitors:'liveMonitors',workflows:'liveWorkflows',scheduled:'liveScheduled',background:'liveBackground',tool:'liveTool'}
+  const tools = {read:'liveRead',edit:'liveEdit',delete:'liveDelete',move:'liveMove',search:'liveSearch',execute:'liveExecute',network:'liveFetch'}
+  const items = cur.resources.filter(item => Object.hasOwn(names,item.kind))
+  if (!items.length) return null
+  const count = items.reduce((n,item) => n + (item.count || 1),0)
+  const key = JSON.stringify([ui.data.room.id,token,cur.tag,cur.since])
+  const open = ui.foldedResources !== key
+  const row = (item,i) => {
+    const interactive = ['browser','terminal','device','computer'].includes(item.kind)
+    const label = item.label || t(tools[item.category] || names[item.kind])
+    return h('div',{key:item.kind+i,class:'ks-row','data-tone':'agent'},
+      span('ks-row__mark',turnDots),span('ks-row__text',t(interactive ? 'usingResource' : 'runningResource',{agent}),' ',
+        h('b',{title:label},label),item.count > 1 && ' × '+item.count),
+      cur.sid && h('button',{type:'button',class:'ks-tray-btn ks-tray-btn--agent',title:t(interactive ? 'takeOverHint' : 'ctxOpen'),
+        onclick:() => kettu.postMessage({type:'focus',room:ui.data.room.id,token})},icon(interactive ? 'cursor' : 'open',14),t(interactive ? 'takeOver' : 'ctxOpen')))
+  }
+  return h('section',{key:'live-resources',class:'ks-tray__section','data-section':'live','aria-label':t('usingCount',{n:count})},
+    h('button',{type:'button',class:'ks-row ks-row--head','aria-expanded':String(open),onclick:() => {
+      ui.foldedResources = open ? key : null
+      ui.draw()
+    }},icon('layers',15),h('b',{},t('usingCount',{n:count})),
+      cur.state === 'needs' && span('ks-row__sub',t('needs')),span('ks-row__end',t(open ? 'foldLive' : 'unfoldLive'),icon(open ? 'down' : 'chevron',12))),
+    open && items.map(row))
+}
+
 function liveTurn(ui) {
   const { room, round } = ui.data
   if (!round) return null
@@ -264,7 +304,6 @@ function liveTurn(ui) {
   }
   const person = room.people.find(b => b.tag === cur.tag)
   const name = person?.name || cur.tag
-  const model = cur.model || person?.model || person?.resolvedModel?.model
   const source = person?.host !== 'local' && person?.label
   const remote = source && source !== 'local'
   const waiting = !['working','sending'].includes(cur.state)
@@ -281,9 +320,10 @@ function liveTurn(ui) {
       box('who',
         h('b', {}, name),
         span('', '@' + cur.tag),
-        model && span('badge clip', model),
+        botReadings(ui, cur, person, round.token),
         remote && span('badge', icon('monitor', 12), span('clip', source))),
-      processTrace(cur),
+      liveResources(ui,cur,round.token),
+      processTrace(cur,ui.composerPrefs?.thread,round.token),
       h('div', { class: 'ks-status', role: 'status' },
         waiting ? span('ks-status__attn') : turnDots,
         cur.since != null && h('time', { id: 'liveElapsed', class: 'ks-status__clock' }, formatTurnClock(cur.since)),
@@ -303,7 +343,7 @@ export function cachedTranscript(ui) {
   return () => {
     const {room, round} = ui.data
     const local = ui.outbox.forRoom(room.id).map(({client,error,accepted}) => [client,error,accepted])
-    const signature = JSON.stringify([room.id, room.away, room.seq, room.replyMode, room.executionMode, room.lead, room.log, room.people, room.pending, round, local, [...ui.states]])
+    const signature = JSON.stringify([ui.foldedResources, ui.composerPrefs, ui.data.models?.fetchedAt, room.id, room.away, room.seq, room.replyMode, room.executionMode, room.lead, room.log, room.people, room.pending, round, local, [...ui.states]])
     if (logSignature !== signature) {
       logTree = transcript(ui, room => empty(ui, room))
       logSignature = signature

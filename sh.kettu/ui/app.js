@@ -8,6 +8,7 @@ import { language, t, title, reason, computer } from './i18n.js'
 import { clock, day, projectSections } from './text.js'
 import { byId, h, span, box, icon, avatar, button, render } from './dom.js'
 import { outbox, cachedTranscript, rememberScroll } from './chat.js'
+import { syncReadingPopup } from './readings.js'
 import { composer } from './compose.js'
 import { sessionSizing } from './resize.js'
 import { infoPanel } from './panel.js'
@@ -19,7 +20,7 @@ const app = byId('app')
 const modal = /** @type {HTMLDialogElement} */ (byId('dialog'))
 const ui = {
   data:null, error:null, rail:false, info:false, tab:'people', more:false, dismissedProjects:new Set(),
-  draw, closeSide, showInfo, openDialog, closeDialog
+  draw, closeSide, showInfo, openDialog, closeDialog, composerPrefs:kettu.composer
 }
 const motion = observeMotion()
 const avatars = avatarStates(draw)
@@ -49,6 +50,7 @@ function connect() {
 }
 
 function receive(msg) {
+  if (msg.composerItems) return ui.items.receive(msg.composerItems)
   if (msg.room || msg.error || msg.refreshNeeded) clearTimeout(connectionTimer)
   if (msg.room) {
     if (msg.layout) ui.sizing.restore(msg.layout)
@@ -87,12 +89,12 @@ function showInfo(tab = 'people', opener) {
   draw()
   byId('closeInfo')?.focus()
 }
-function openDialog(type, opener, member) {
+function openDialog(type, opener, member, picker) {
   dialogOpener = opener
   ui.error = null
   ui.more = false
   ui.rail = false
-  ui.dialog = {type, member, room:ui.data.room.id, query:'', name:''}
+  ui.dialog = {type, member, picker, room:ui.data.room.id, query:'', name:''}
   ops.clear('dialog')
   draw()
   modal.showModal()
@@ -319,6 +321,7 @@ function draw() {
     if (modal.childNodes.length) render(modal, [])
   }
   restore()
+  syncReadingPopup(ui)
   if (!overlay && !ui.dialog) acknowledgeVisible()
 }
 
@@ -361,6 +364,10 @@ document.addEventListener('pointerdown', e => {
   }
 })
 narrow.onchange = () => { ui.rail = false; draw() }
+kettu.onComposer?.(prefs => {
+  ui.composerPrefs = prefs
+  draw()
+})
 applyAvatarPalette(kettu.theme)
 kettu.onTheme(theme => applyAvatarPalette(theme))
 language(kettu.locale)

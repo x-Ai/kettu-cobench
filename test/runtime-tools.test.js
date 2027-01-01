@@ -69,6 +69,12 @@ function createRuntime({
       if (method === 'settings.get') return state.settings[args[0]]
       if (method === 'workspace.projects') return structuredClone(state.projects)
       if (method === 'workspace.mcpServers') return structuredClone(state.mcpServers)
+      if (method === 'usage.limits.list') return state.limits?.(args[0]) ?? {accounts:[]}
+      if (method === 'sessions.usage') {
+        state.usageCalls = (state.usageCalls || 0) + 1
+        if (!state.readUsage) throw Error('No host function "sessions.usage"')
+        return state.readUsage(args[0])
+      }
       if (method.startsWith('sessions.')) return sessionCall(state, method, args[0])
       if (method === 'tools.list') return listTools(state)
       if (method === 'tools.call') {
@@ -162,7 +168,7 @@ function createRuntime({
 
 test('manifest declares session/workspace permissions, events, and defaultExecutionMode setting', () => {
   const ext = manifest.extensions['sh.kettu']
-  for (const perm of ['workspace.read', 'projects.paths', 'sessions.summary', 'sessions.start', 'sessions.control', 'sessions.content']) {
+  for (const perm of ['usage.read', 'workspace.read', 'projects.paths', 'sessions.summary', 'sessions.start', 'sessions.control', 'sessions.content']) {
     assert.ok(ext.permissions.includes(perm), 'missing permission ' + perm)
   }
   assert.ok(ext.events.includes('session.turnEnded'))
@@ -313,6 +319,107 @@ test('session engine injects bound directory and MCP list, harvests tool summari
   assert.equal(guestAda.sid, undefined)
   assert.equal(guestAda.workspace, undefined)
   assert.equal(guestAda.tools.length, 32)
+})
+
+test('live calls and counters belong only to the active local turn and disappear before the reply', async () => {
+  const rt = createRuntime()
+  await rt.inviteAll()
+  await rt.send('@ada use tools')
+  const s = rt.state.sessions.get('sess-1')
+  const reading = {context:{used:98237,size:120000}, tokens:{total:88000,input:6000,output:2000,cacheRead:80000,cacheWrite:0},
+    lastRequest:{input:100,output:200,cacheRead:300,cacheWrite:0}, speed:null}
+  rt.state.readUsage = id => { assert.equal(id,s.id); return reading }
+  rt.state.limits = ({agentId}) => ({accounts:[{agentId, windows:[
+    {usedPercent:99,models:['other']},{usedPercent:98,resetsAt:1},{usedPercent:97,extraUsage:true},
+    {usedPercent:76,label:'Daily',resetsAt:null}
+  ]}]})
+  const calls = [
+    {title:'read_file',status:'completed',output:'PRIVATE_OUTPUT'},
+    {title:'mcp__kettu__browser_navigate',status:'in_progress',input:'{"url":"PRIVATE_URL"}'},
+    {title:'terminal_run',status:'pending',input:'{"name":"Build logs","command":"PRIVATE_COMMAND"}'},
+    {title:'terminal_input',status:'cancelled'},
+    {title:'look up PRIVATE_QUERY',kind:'search',status:'in_progress'}
+  ]
+  s.background = {commands:2,subagents:1}
+  s.activity = {entry:'tool-1',kind:'other',title:'browser_navigate',detail:'PRIVATE_DETAIL'}
+  rt.state.readSessionHandler = () => ({total:1,turns:[historyTurn(1,s.agent,s.prompt,'',calls)]})
+  await rt.emit('session.activityChanged',{session:s})
+  const current = rt.last().round.current
+  assert.deepEqual(current.resources,[{kind:'browser'},{kind:'terminal',label:'Build logs'},
+    {kind:'tool',category:'search',count:1},{kind:'commands',count:2},{kind:'subagents',count:1}])
+  assert.deepEqual(current.tools,[{name:'read_file',status:'ok'},{name:'terminal_input',status:'error'}])
+  assert.equal(current.usage.quota.used,76)
+  assert.deepEqual(current.usage.context,reading.context)
+  assert.doesNotMatch(JSON.stringify(current),/PRIVATE_/)
+  const room = rt.helpers.getDb().rooms[0]
+  assert.doesNotMatch(JSON.stringify(rt.helpers.guestView(room)),/sess-1|Build logs|98237|"resources"|"usage"/)
+  assert.doesNotMatch(JSON.stringify(rt.room().active),/Build logs|98237|"resources"|"usage"/)
+  for (const call of calls) call.status = 'completed'
+  s.background = null
+  await rt.emit('session.activityChanged',{session:s})
+  assert.equal(rt.last().round.current.resources,undefined,'finished entries override stale activity')
+  assert.equal(rt.last().round.current.tools.length,calls.length)
+  rt.state.readSessionHandler = null
+  await rt.emit('session.turnEnded',complete(s,'done'))
+  const bot = rt.room().log.find(m => m.kind === 'bot')
+  assert.equal(bot.usage.context.used,98237)
+  assert.equal(bot.agent,s.agent)
+  assert.equal(bot.resources,undefined)
+  assert.doesNotMatch(JSON.stringify(rt.helpers.guestView(room)),/sess-1|98237|"resources"|"usage"/)
+})
+
+test('activity without tools clears on stop, errors and late events', async () => {
+  for (const status of ['stop','failed']) {
+    const rt = createRuntime()
+    await rt.inviteAll()
+    await rt.send('@ada live')
+    const s = rt.state.sessions.get('sess-1')
+    s.activity = {entry:'currently-running',title:'device_snapshot',kind:'other'}
+    await rt.emit('session.activityChanged',{session:s})
+    assert.deepEqual(rt.last().round.current.resources,[{kind:'device'}])
+    if (status === 'stop') await rt.ui('stop',{token:rt.last().round.token})
+    else await rt.emit('session.turnEnded',complete(s,'',[],'failed'))
+    await rt.emit('session.activityChanged',{session:s})
+    assert.equal(rt.last().round?.current?.resources,undefined)
+    assert.doesNotMatch(JSON.stringify(rt.room()),/"resources"/)
+  }
+})
+
+test('legacy turn summaries omit identifiers, reject stale counters and never fabricate speed', async () => {
+  for (const stale of [false,true]) {
+    const rt = createRuntime()
+    await rt.inviteAll()
+    await rt.send('@ada legacy')
+    const s = rt.state.sessions.get('sess-1')
+    rt.state.limits = () => { throw Error('permission denied') }
+    await rt.emit('session.activityChanged',{session:s})
+    const event = complete(s,'legacy reply')
+    event.session.lastTurn = {...s.lastTurn,endedAt:s.lastTurn.endedAt - Number(stale)}
+    event.usage = {inputTokens:20,outputTokens:100,cacheReadTokens:30,cacheWriteTokens:2,reasoningTokens:5,
+      requestCount:3,accountKey:'PRIVATE_ACCOUNT',estUsd:1234}
+    await rt.emit('session.turnEnded',event)
+    const bot = rt.room().log.find(m => m.kind === 'bot')
+    assert.equal(bot.text,'legacy reply')
+    assert.equal(rt.state.usageCalls,1,'unsupported hosts are probed only once')
+    assert.deepEqual(bot.usage,stale ? undefined : {turn:{input:20,output:100,thought:5,cacheRead:30,cacheWrite:2,requestCount:3}})
+    assert.doesNotMatch(JSON.stringify(rt.room()),/PRIVATE_ACCOUNT|estUsd/)
+  }
+})
+
+test('a later send during optional usage collection cannot change the verified reply or supply its readings', async () => {
+  const rt = createRuntime()
+  await rt.inviteAll()
+  await rt.send('@ada original')
+  const s = rt.state.sessions.get('sess-1')
+  rt.state.readUsage = () => {
+    s.state = 'running'
+    s.lastTurn = null
+    return {context:{used:999,size:1024}}
+  }
+  await rt.emit('session.turnEnded',complete(s,'original reply'))
+  const bot = rt.room().log.find(m => m.kind === 'bot')
+  assert.equal(bot.text,'original reply')
+  assert.equal(bot.usage,undefined)
 })
 
 test('tool-only, pre-tool commentary, moved or unverifiable final replies are never shared', async () => {

@@ -57,11 +57,18 @@ export function sessionSizing(app) {
     }
   }
 
+  // Applying the scrollbar gutter also resizes the observed width track.
+  // Commit it outside observer delivery, including when a room changes.
+  let resizeFrame
   const observer = new ResizeObserver(() => {
-    if (!track) return
-    const gutter = log ? log.offsetWidth - log.clientWidth : 0
-    track.closest('.ks-session').style.setProperty('--kb-gutter', gutter + 'px')
-    syncWidth()
+    if (resizeFrame) return
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = null
+      if (!track?.isConnected) return
+      const gutter = log ? log.offsetWidth - log.clientWidth : 0
+      track.closest('.ks-session').style.setProperty('--kb-gutter', gutter + 'px')
+      syncWidth()
+    })
   })
 
   function observe() {
