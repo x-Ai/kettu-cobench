@@ -460,6 +460,7 @@
       case 'open':
         setTimeout(() => pushState(), 40)
         return
+      case 'resize':
       case 'sync':
         return
       case 'seen':

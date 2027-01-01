@@ -130,7 +130,8 @@ test('only the latest message from the active Bot shares the live avatar state',
   const log = ['ada','ada','ben'].map((tag,id) => ({kind:'bot',tag,author:tag,id,text:'ok',at:1}))
   const tree = transcript({data:{room:{people,log}}, states:new Map([['ada','working']]),
     outbox:{forRoom:() => []}})
-  const messages = tree.children[0].children.filter(c => c.tag === 'article')
+  const column = tree.children[0].children.find(c => c.attrs.class === 'ks-thread__column')
+  const messages = column.children.filter(c => c.tag === 'article')
   assert.deepEqual(messages.map(m => m.children[0].children[0].attrs['data-state']),['idle','working','idle'])
 })
 

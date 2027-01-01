@@ -276,6 +276,7 @@ export interface RoomOptions {
 }
 
 export type UiCommand = { opId?: string; room?: string } & (
+  | { type: 'resize'; width: number | null; height: number | null }
   | { type: 'open' | 'scan' | 'sync' | 'refresh_catalog'; room?: string }
   | { type: 'pick'; id: string }
   | { type: 'seen'; room: string; seq: number }
@@ -317,6 +318,7 @@ export type UiCommand = { opId?: string; room?: string } & (
 )
 
 export interface PageReceipt {
+  layout?: { width: number | null; height: number | null }
   receipts?: true
   opId?: string
   done?: UiCommand['type']

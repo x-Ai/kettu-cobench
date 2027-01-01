@@ -31,6 +31,8 @@ Multi-Bot project collaboration workbench for [Kettu](https://www.kettu.sh) — 
 5. Control cross-host group visibility and Bot sharing under **Sharing**.
 6. Choose **More › Create session draft** to review and edit the speaker names and messages displayed in this group. On Kettu ≥ 0.1.111, **Open draft** prefills a new session without sending anything. If you already have a draft, Kettu lets you append, replace or cancel. On older versions use **Copy** and paste manually. Drafts from paired groups open locally.
 
+Hover over either edge of the messages and drag to resize both the conversation and the composer. Drag the top edge of the composer to adjust its height. Double-click a handle or press Home to restore standard width or automatic height. You can also Tab to a handle and use the arrow keys, holding Shift for larger steps. CoBench saves these sizes locally across groups.
+
 ## Permissions
 
 | Permission | Purpose |
@@ -68,5 +70,7 @@ For type checks, run `npm ci` followed by `npm run typecheck`. The checks fetch 
 The default is v0.2.3. These tests simulate session and paired-host behavior. Check real permissions, upgrades and paired devices in Kettu before release.
 
 ## Acknowledgements
+
+The resize grips reuse sizing, live preview functions and CSS from [Kettu v0.2.4](https://github.com/KettuAI/Kettu/tree/v0.2.4/src/renderer/src), with event handling and storage adapted for custom views. © 2026 Amigoer, AGPL-3.0-only.
 
 This project is built on [Yuqiao-Wang/kettu-bot-groups](https://github.com/Yuqiao-Wang/kettu-bot-groups) `v0.4.3`. Although substantial modifications and extensions have been made here, sincere thanks go to the original author for creating the foundation.

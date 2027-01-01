@@ -383,7 +383,7 @@ test('join notices alone stay empty and each chat day gets one divider', ctx => 
   assert.equal(transcript(ui,() => 'empty'), 'empty')
   room.log.push({kind:'owner',id:3,at:yesterday,text:'yesterday'},
     {kind:'owner',id:4,at:now,text:'today'}, {kind:'owner',id:5,at:now+1000,text:'later'})
-  const rows = id(chat(),'log').children
+  const rows = one(chat(),'class','ks-thread__column').children
   assert.deepEqual(rows.map(row => row.attrs.class === 'day' ? text(row) : row.attrs.key),
     ['昨天','m-1','m-2','m-3','今天','m-4','m-5'])
 })

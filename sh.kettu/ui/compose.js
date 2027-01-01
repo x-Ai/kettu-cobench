@@ -3,6 +3,7 @@ import { turnDots } from './turn-dots.js'
 import { t, tagList, reason, computer, formatTurnClock } from './i18n.js'
 import { atCursor, rankMentions, editingMention, recipients, elapsed, turnStates } from './text.js'
 import { h, span, box, button, icon, byId, render } from './dom.js'
+import { autoSizeInput } from './resize.js'
 
 function roundStrip(ui) {
   const {room, round} = ui.data
@@ -45,14 +46,6 @@ export function audience(result, menu, room) {
   return span('aud',t('audience'),h('b',{},value))
 }
 
-function resize(input) {
-  const style = getComputedStyle(input)
-  const row = parseFloat(style.lineHeight)
-  const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
-  input.style.height = 'auto'
-  input.style.height = Math.min(input.scrollHeight, 8 * row + padding) + 'px'
-}
-
 export function composer(ui, rememberScroll = () => () => {}) {
   const drafts = new Map()
   let menu, active = 0
@@ -63,7 +56,7 @@ export function composer(ui, rememberScroll = () => () => {}) {
   let observed, width, lastRoom, lastPlaceholder
   function scheduleResize() {
     requestAnimationFrame(() => {
-      if (observed?.isConnected && !observed.composing) resize(observed)
+      if (observed?.isConnected) autoSizeInput(observed)
     })
   }
   // Only width changes affect wrapping. Updating height inside observer delivery
@@ -91,7 +84,7 @@ export function composer(ui, rememberScroll = () => () => {}) {
   function refresh() {
     const restore = rememberScroll()
     render(byId('composer'), controls())
-    if (!input().composing) resize(input())
+    autoSizeInput(input())
     restore()
   }
 
@@ -152,7 +145,7 @@ export function composer(ui, rememberScroll = () => () => {}) {
     menu = null
     drafts.delete(room().id)
     ui.outbox.send(room().id,text)
-    resize(input())
+    autoSizeInput(input())
     input().focus()
   }
 
@@ -202,7 +195,7 @@ export function composer(ui, rememberScroll = () => () => {}) {
         key:'write',
         class:'composer-write',
         onpointerdown:e => {
-          if (e.target.closest('textarea,button')) return
+          if (e.target.closest('textarea,button,[data-composer-own]')) return
           const field = input()
           if (field && !field.disabled) {
             e.preventDefault()
@@ -210,6 +203,7 @@ export function composer(ui, rememberScroll = () => () => {}) {
           }
         }
       },
+        ui.sizing.heightGrip(),
         h('textarea', {
           id:'input', value:text, rows:1, maxlength:1800, disabled, 'aria-label':t('message'),
           placeholder:lead ? t('leadPrompt',{tag:lead.tag}) : t(room().away ? 'awayInput' : disabled ? 'no_members' : room().replyMode === 'mention' ?
@@ -249,7 +243,7 @@ export function composer(ui, rememberScroll = () => () => {}) {
   },1000)
   return () => {
     if (menu && menu.room !== room().id) menu = null
-    return h('footer',{class:'dock',key:'dock'},
-      roundStrip(ui),ui.ops.notice('stop'),h('div',{class:'composer',id:'composer'},controls()))
+    return h('footer',{class:'dock',key:'dock'},box('ks-thread__column',
+      roundStrip(ui),ui.ops.notice('stop'),h('div',{class:'composer',id:'composer'},controls())))
   }
 }

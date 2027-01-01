@@ -242,7 +242,7 @@ function empty(ui, room) {
   const lead = room.people.find(b => b.key === room.lead)
   const hint = room.replyMode === 'mention' ? 'mentionPrompt' :
     room.replyMode === 'all' ? 'allPrompt' : 'firstMessageHint'
-  return h('div', {class:'state-box',id:'empty'},
+  return h('div', {class:'state-box ks-thread__column',id:'empty'},
     box('mark', icon(none ? 'users' : 'group',24)),
     h('h3', {}, t(none ? 'firstMember' : 'firstMessage')),
     h('p', {}, lead ? t('leadPrompt',{tag:lead.tag}) : t(none ? 'firstMemberHint' : hint)),
@@ -313,6 +313,9 @@ export function cachedTranscript(ui) {
 }
 
 function bottom(log) {
+  // A scroll event or breakpoint redraw can arrive after reflow but before
+  // ResizeObserver moves the previously pinned viewport to its new bottom.
+  if (following && log.scrollTop === pinnedTop) return true
   return log.scrollHeight - log.clientHeight - log.scrollTop < 35
 }
 
@@ -324,7 +327,7 @@ const awayText = {
 function away(ui, room) {
   const [heading, hint] = awayText[room.away] || ['farLoading']
   const name = room.hostName
-  return h('div',{class:'state-box',id:'away'},
+  return h('div',{class:'state-box ks-thread__column',id:'away'},
     box(hint ? 'mark bad' : 'mark',icon(hint ? 'alert' : 'monitor',24)),
     h('h3',{},t(heading,{name})),hint && h('p',{},t(hint,{name})),
     hint && room.away !== 'unpaired' &&
@@ -365,29 +368,39 @@ export function transcript(ui, empty) {
     if (following) byId('newMessages').hidden = true
   }
   return h('div', {class:'stream',key:'stream'},
-    h('div',{id:'log',key:room.id,class:'log',role:'log','aria-label':t('transcript'),onscroll:scroll},rows),
+    h('div',{id:'log',key:room.id,class:'log',role:'log','aria-label':t('transcript'),onscroll:scroll},
+      box('ks-thread__column',rows)),
     button('newMessages','down',() => {
       const log = byId('log')
-      log.scrollTop = log.scrollHeight
+      followBottom(log)
       byId('newMessages').hidden = true
     },'line',{id:'newMessages',hidden:true}))
 }
 
 let following = true
+let pinnedTop
+function followBottom(log) {
+  following = true
+  log.scrollTop = log.scrollHeight
+  pinnedTop = log.scrollTop
+}
+
 let observer
 function observe(log) {
   observer?.disconnect()
   observer = new ResizeObserver(() => {
-    if (following) log.scrollTop = log.scrollHeight
+    if (following) followBottom(log)
   })
   observer.observe(log)
+  // Rewrapping a column can change the scroll height without resizing the viewport.
+  observer.observe(log.firstElementChild)
 }
 
 // Capture before the layout changes, including changes to the height of the composer.
 export function rememberScroll() {
   const old = byId('log')
   const follow = !old || bottom(old)
-  const last = old?.lastElementChild?.renderKey
+  const last = old?.firstElementChild?.lastElementChild?.renderKey
   return () => {
     const log = byId('log')
     if (!log) {
@@ -397,8 +410,8 @@ export function rememberScroll() {
     if (log !== old) observe(log)
     following = log !== old || follow
     if (following) {
-      log.scrollTop = log.scrollHeight
+      followBottom(log)
       byId('newMessages').hidden = true
-    } else if (last !== log.lastElementChild?.renderKey) byId('newMessages').hidden = false
+    } else if (last !== log.firstElementChild?.lastElementChild?.renderKey) byId('newMessages').hidden = false
   }
 }

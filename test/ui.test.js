@@ -296,11 +296,9 @@ test('one Bot keeps its color across chat, filtered invitations, sharing and mem
   assert.equal(color(dialogContent(ui)), initial)
 })
 
-test('the narrow composer reserves space for two full lines plus padding', () => {
+test('the composer reserves two full lines plus padding at all widths', () => {
   const css = readFileSync('sh.kettu/ui/style.css','utf8')
-  const narrow = css.split(/@media\s*\(max-width:\s*720px\)\s*\{/).slice(1)
-  const rules = narrow.map(section => section.split('\n}')[0]).join('\n')
-  const height = rules.match(/\.composer textarea\s*\{[^}]*min-height:\s*calc\(([\d.]+)lh\s*\+\s*([\d.]+)rem\)/)
+  const height = css.match(/\.composer textarea\s*\{[^}]*min-height:\s*calc\(([\d.]+)lh\s*\+\s*([\d.]+)rem\)/)
   const padding = css.match(/\.composer textarea\s*\{[^}]*padding:\s*([\d.]+)rem/)
   assert.ok(height && padding)
   assert.ok(Number(height[1]) >= 2)

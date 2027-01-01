@@ -2905,8 +2905,26 @@ async function change(r, m, options = {}) {
   }else return false
   return true
 }
+// Custom views cannot reach Kettu's localStorage. Keep presentation preferences
+// on this device, outside group history and the messages sent to paired computers.
+const LAYOUT = 'room-layout'
+function roomLayout(value) {
+  if (!value || typeof value !== 'object') return
+  const {width, height} = value
+  if (width !== null && !(Number.isSafeInteger(width) && width >= 480)) return
+  if (height !== null && !(Number.isSafeInteger(height) && height > 0)) return
+  return {width, height}
+}
+
 async function ui({view,message:m,frame}){
   if(view!=='room'||!m)return
+  if (m.type === 'resize') {
+    const layout = roomLayout(m)
+    if (!layout) return
+    if (layout.width === null && layout.height === null) await kettu.call('storage.delete', LAYOUT)
+    else await kettu.call('storage.set', LAYOUT, layout)
+    return
+  }
   const r=currentRoom()
   if (m.type === 'send') {
     const client = cap(m.client, 80)
@@ -2917,7 +2935,8 @@ async function ui({view,message:m,frame}){
   if(m.type==='open'||m.type==='scan'){
     if (m.type==='scan' && db.remote) sendPeer(db.remote.host,{op:'page',room:db.remote.id,m:{type:'scan'}}).catch(() => {})
     await discover(m.type==='scan',true)
-    return publish(receipt(m),frame)
+    const layout = m.type === 'open' && roomLayout(await kettu.call('storage.get', LAYOUT).catch(() => null))
+    return publish(layout ? {...receipt(m),layout} : receipt(m),frame)
   }
   if(m.type==='pick'){
     const at = spot(m.id), moved = at || db.remote

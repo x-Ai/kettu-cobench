@@ -9,6 +9,7 @@ import { clock, day, projectSections } from './text.js'
 import { byId, h, span, box, icon, avatar, button, render } from './dom.js'
 import { outbox, cachedTranscript, rememberScroll } from './chat.js'
 import { composer } from './compose.js'
+import { sessionSizing } from './resize.js'
 import { infoPanel } from './panel.js'
 import { dialogContent } from './dialogs.js'
 import { operations, ACK_MS } from './actions.js'
@@ -24,6 +25,7 @@ const motion = observeMotion()
 const avatars = avatarStates(draw)
 ui.states = avatars.states
 ui.outbox = outbox(draw)
+ui.sizing = sessionSizing(app)
 const dock = composer(ui, rememberScroll)
 const panel = infoPanel(ui)
 const ops = ui.ops = operations(ui)
@@ -49,6 +51,7 @@ function connect() {
 function receive(msg) {
   if (msg.room || msg.error || msg.refreshNeeded) clearTimeout(connectionTimer)
   if (msg.room) {
+    if (msg.layout) ui.sizing.restore(msg.layout)
     avatars.update(msg)
     if (!msg.room.id) {
       ui.info = ui.more = false
@@ -300,12 +303,14 @@ function draw() {
   render(app, [
     blank ? noGroups(warning) : h('section',{id:'chat',class:'chat',inert:overlay},
       header(room), recentProjectBanner(), alertBox(warning,true), alertBox(ui.error), ops.notice('refresh'),
-      messages(), dock()),
+      h('div',{class:'ks-session',key:'session'},
+        messages(), dock(), ui.sizing.widthGrips())),
     !blank && panel(),
     overlay && h('div',{key:'scrim',class:'scrim',onclick:() => closeSide()})
   ])
   motion()
   ui.observeInput()
+  ui.sizing.observe()
   if (ui.dialog) {
     modal.dataset.dialog = ui.dialog.type
     render(modal, dialogContent(ui))
