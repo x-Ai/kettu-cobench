@@ -1,11 +1,16 @@
 {
+  "name": "kettu-cobench",
   "private": true,
   "type": "module",
   "scripts": {
     "pretest": "node testing/sdk.js",
-    "test": "node --test"
+    "test": "node --test",
+    "typecheck": "node testing/sdk.js --types && tsc -p jsconfig.host.json && tsc -p jsconfig.ui.json && tsc --noEmit --strict --target es2022 testing/contracts.ts"
   },
   "engines": {
     "node": ">=22"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3"
   }
 }

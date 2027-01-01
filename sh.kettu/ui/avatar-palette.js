@@ -115,9 +115,11 @@ export function parseRGB(value) {
   return rgb?.every(Number.isFinite) ? rgb : null
 }
 
+/** @param {number[]} rgb */
 const packed = ([r,g,b]) => (r << 16) | (g << 8) | b
 const hex = rgb => rgb && '#' + packed(rgb).toString(16).padStart(6,'0')
 
+/** @param {Partial<PageTheme>} [theme] */
 export function avatarPalette({mode, tokens = {}} = {}) {
   const dark = mode === 'dark'
   function changed(name) {

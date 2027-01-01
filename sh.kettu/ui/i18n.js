@@ -122,6 +122,12 @@ export const messages = {
   hosts_unavailable: ['配对电脑列表暂时不可用，本机的 Bot 仍然可以用。', 'Paired computers are unavailable. Bots on this computer still work.'],
   scan_failed: ['部分电脑没有响应，请确认对方已安装相同插件并开启共享。', 'Some computers did not respond. Check that they have this plugin and sharing is on.'],
   storage_read: ['读不到群聊记录。请重新加载插件后再试。', 'Could not read group history. Reload the plugin and try again.'],
+  storage_full: ['群聊数据过大，本次更改未保存。请减少自定义头像或清理不需要的记录后再试。', 'Group data is too large to save. Remove unused photos or history and try again.'],
+  page_compact: ['内容较多，当前页面已精简显示。完整记录仍保存在群所在的电脑上。', 'Showing a smaller view. Full history remains on the computer hosting this group.'],
+  page_full: ['页面数据过大，无法刷新。请重新打开群聊核对结果。', 'The page is too large to refresh. Reopen the group to check the result.'],
+  far_busy: ['{name} 消息积压，请稍后核对群聊再试。', '{name} is busy. Check the group before retrying.'],
+  draft_unavailable: ['无法打开新会话草稿。请复制下方文字，或检查 Kettu 版本和项目是否可用。', 'Could not open the draft. Copy the text, or check the Kettu version and project.'],
+  draft_text: ['草稿内容不能为空，且不能超过 100000 个字符。', 'Enter between 1 and 100,000 characters for the draft.'],
   storage_write: ['群聊记录保存失败。请重新打开群聊后重试。', 'Could not save group history. Reopen the group and try again.'],
   missing_group: ['找不到这个群聊。请从群聊列表重新选择。', 'Group not found. Pick another group from Groups.'],
   switched: ['群聊已切换，请重试。', 'The group changed. Try again.'],
@@ -193,6 +199,12 @@ export const messages = {
   traceResult: ['结果', 'Result'],
   traceError: ['错误', 'Error'],
   copyText: ['复制', 'Copy'],
+  draft: ['转为会话草稿', 'Create session draft'],
+  draftSub: ['预览并编辑当前群聊的消息', 'Review and edit messages from this group'],
+  draftPreview: ['草稿内容', 'Draft text'],
+  draftHint: ['只包含当前显示的消息正文和发言人。打开后不会自动发送。旧版 Kettu 可复制内容后手动粘贴。', 'Only visible messages and speaker names are included. Nothing is sent automatically. On older Kettu versions, copy and paste the text manually.'],
+  draftOpen: ['打开草稿', 'Open draft'],
+  copyManually: ['已选中文字，请使用系统复制命令。', 'Text selected. Use your system copy command.'],
   copiedText: ['已复制', 'Copied'],
   turnWorking: ['处理中', 'Working'],
   turnClockSec: ['{s} 秒', '{s}s'],
@@ -280,7 +292,7 @@ export const messages = {
   notSent: ['未发送：{reason}', 'Not sent: {reason}'],
   pending: ['排队中，等上一轮结束', 'Queued until this round ends'],
   retry: ['重试', 'Try again'],
-  noAck: ['插件没有回应，请重试。', 'No response from the plugin. Try again.'],
+  noAck: ['尚未收到确认，请先核对群聊再重试。', 'No confirmation yet. Check the group before retrying.'],
   dismiss: ['关闭', 'Close'],
   cancel: ['取消', 'Cancel'],
   save: ['保存', 'Save'],
@@ -370,6 +382,7 @@ export function formatTurnTokens(count) {
   return t('turnTokens', { n: formatted })
 }
 
+/** @param {Pick<import('../../types/groups').SystemMessage, 'e' | 'a' | 'text'>} message */
 export function eventText({ e, a = {}, text }) {
   if (!e || !Object.hasOwn(messages, e)) return text
   if (e === 'joined') return t(e, {tag:a.tag, computer:computer(a)})

@@ -1050,3 +1050,64 @@ test('official SDK reads only the matching new turn on start and reuse', async (
   assert.deepEqual(replies[1].tools, [{name:'check',status:'error'}])
   assert.equal(w.plugin.toolCalls.filter(t => t.name === 'start_session').length, 1)
 })
+
+test('large photos, tool histories and catalogs fit without mutating the source or losing receipts', async () => {
+  const photo = {kind:'photo',src:'data:image/jpeg;base64,/9j/' + 'A'.repeat(5968)}
+  const initial = world()
+  await initial.invite()
+  const room = initial.room()
+  room.log = Array.from({length:140},(_,i)=>({id:i+1,kind:'bot',who:'Ada',tag:'ada',at:i,
+    text:'群聊'.repeat(100),tools:Array.from({length:32},()=>({name:'t'.repeat(80),status:'ok'}))}))
+  room.seq = 140
+  room.people = Array.from({length:32},(_,i)=>({...room.people[0],id:String(i),
+    key:JSON.stringify(['local',String(i)]),tag:'ada'+i,customAvatar:photo}))
+  const ids = Array.from({length:20},(_,i)=>i ? i.toString().padStart(24,'0') : 'home')
+  const storage = {'groups-v3':{schemaVersion:2,rooms:ids,selected:'home',shared:[],jobs:[]}}
+  for (const id of ids) storage['groups-v3-'+id] = id==='home'?room:{...room,id,people:[],log:[],avatar:photo}
+  const w = world({storage})
+  w.state.bots = Array.from({length:1400},(_,i)=>({id:'a'+i,handle:'ada'+i,description:'x'.repeat(140),name:'a'.repeat(48)}))
+  const opened = await w.ui('open',{opId:'open-1'})
+  assert.equal(opened.warning.code,'page_compact')
+  assert.equal(opened.opId,'open-1')
+  assert.equal(opened.room.log.at(-1).id,140)
+  assert.equal(opened.room.people.length,32)
+  assert.equal(opened.room.people[0].avatar.src,photo.src)
+  await w.ui('sync')
+  const saved = await w.ui('rename',{title:'Large',opId:'name-1'})
+  assert.equal(saved.done,'rename')
+  assert.equal(saved.opId,'name-1')
+  assert.equal(w.room().log[0].tools.length,32)
+  assert.equal(w.room(ids[1]).avatar.src,photo.src)
+  await w.send('hello','large')
+  await w.send('hello','large')
+  assert.equal(w.room().log.filter(m=>m.client==='large').length,1)
+  assert.ok(w.plugin.posted.every(p=>Buffer.byteLength(JSON.stringify(p.message))<=960*1024))
+})
+
+test('only a page request can open a local draft and older hosts retain the conversation', async () => {
+  const project = {projectKey:'proj',projectName:'Demo',projectPath:'/work/demo'}
+  const w = world({workspace:{projects:[project]}})
+  await w.invite()
+  await w.ui('room_workspace',{projectKey:project.projectKey})
+  const original = structuredClone(w.room())
+  const text = '/fix\nreview'
+  for (const bad of ['   ','a'.repeat(100001),null]) {
+    assert.equal((await w.ui('draft',{text:bad})).error.code,'draft_text')
+  }
+  assert.equal((await w.ui('draft',{text,room:'missing'})).error.code,'switched')
+  assert.deepEqual(w.plugin.opened,[])
+  const result = await w.ui('draft',{text,opId:'draft-1'})
+  assert.equal(result.opId,'draft-1')
+  if (process.env.KETTU_VERSION === 'v0.1.108') {
+    assert.equal(result.error.code,'draft_unavailable')
+    assert.deepEqual(w.plugin.opened,[])
+  } else {
+    assert.equal(result.done,'draft')
+    assert.deepEqual(w.plugin.opened,[{kind:'compose',text,project:'proj',focus:true}])
+    assert.equal(w.plugin.posted.at(-1).frame,'one')
+  }
+  assert.deepEqual(w.room(original.id),original)
+  assert.equal(w.state.handoffs.length,0)
+  await w.send('@ada hello')
+  assert.equal(w.state.handoffs.length,1)
+})

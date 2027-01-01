@@ -453,6 +453,10 @@
     const room = rooms[cmd.room || activeId]
 
     switch (cmd.type) {
+      case 'draft':
+        // The standalone preview has no Kettu composer.
+        emitMessage({error:{code:'draft_unavailable'}})
+        return
       case 'open':
         setTimeout(() => pushState(), 40)
         return

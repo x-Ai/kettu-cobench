@@ -8,6 +8,7 @@ import { t } from './i18n.js'
 
 const DEFAULT_EFFORTS = ['low', 'medium', 'high']
 
+/** @type {Array<[RegExp, {quality:number, speed:number, cost:number}]>} */
 const RATING_FAMILIES = [
   [/fable/i, { speed: 1, quality: 5, cost: 5 }],
   [/opus/i, { speed: 2, quality: 5, cost: 4 }],

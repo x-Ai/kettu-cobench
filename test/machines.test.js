@@ -179,12 +179,12 @@ test('an offline, silent or older computer is named as such and never blocks thi
   assert.deepEqual(quiet.last().machines, [{id:'old', name:'Old desk', online:true, state:'silent'}])
   assert.equal(quiet.last().sync, true)
   assert.equal(quiet.last().room.id, 'home')
-  // An answer that never comes ends the wait of the page after 8.5 seconds.
+  // The remote deadline still expires before the page's acknowledgement timer.
   await quiet.receive('old', {op:'state', groups:[{id:'home', title:'Theirs', n:2}], sig:{}})
   await quiet.ui('pick', {id:far('home','old')})
   await quiet.ui('send', {text:'hello', client:'c9'})
   assert.equal(quiet.last().error, undefined)
-  await quiet.plugin.advance(8500)
+  await quiet.plugin.advance(20000)
   assert.deepEqual(quiet.last().error, {code:'far_silent', a:{name:'Old desk'}, client:'c9'})
 })
 
@@ -205,6 +205,7 @@ test('thumbnails, session ids and oversized transcripts stay on the group\'s own
   assert.ok(Math.max(...sent) < 256 * 1024, String(Math.max(...sent)))
   assert.ok(Math.max(...sent) > 100 * 1024)
   assert.ok(page.room.log.length > 100 && page.room.log.length < 160)
+  assert.equal(page.warning.code,'page_compact')
   assert.equal(page.room.log.at(-1).id, room.seq)
   assert.equal(page.room.avatar, null)
   assert.equal(page.room.people[0].avatar, null)
@@ -340,4 +341,72 @@ test('with no paired computer nothing is asked and the page gets no machines', a
   await w.ui('sync')
   assert.deepEqual(w.plugin.remoteSent, [])
   assert.equal(w.plugin.storage.size, 0)
+})
+
+test('busy watch retries once, a busy page command keeps its client and is never replayed',async () => {
+  const sent = []
+  const w = world({groups:true, remoteStreamSend({payload}) {
+    sent.push(payload)
+    if (sent.length === 1 || payload.op === 'page') throw Error('busy')
+  }})
+  w.state.hosts = [{id:'B',name:'Desk B',online:true,platform:'linux'}]
+  await w.ui('open')
+  await w.plugin.advance(500)
+  assert.deepEqual(sent.map(p=>p.op),['watch','watch'])
+  await w.receive('B',{op:'state',groups:[{id:'home',title:'Other',n:1}],sig:{}})
+  await w.ui('pick',{id:far('home')})
+  await w.ui('send',{client:'one',text:'hello'})
+  assert.equal(w.last().error.code,'far_busy')
+  assert.equal(w.last().error.client,'one')
+  await w.plugin.advance(21000)
+  assert.equal(sent.filter(p=>p.op==='page').length,1)
+})
+
+test('forwarded settings return the local operation id, including a rejection', async () => {
+  const {A,run}=await setup()
+  await run(A,'open')
+  await run(A,'pick',{id:far('home')})
+  const saved = await run(A,'rename',{title:'OK',opId:'save-1'})
+  assert.equal(saved.ack.opId,'save-1')
+  const rejected = await run(A,'rename',{title:'',opId:'save-2'})
+  assert.equal(rejected.ack.opId,'save-2')
+  assert.equal(rejected.ack.error.code,'name_required')
+})
+
+test('a draft for a paired group stays in the local window and sends no page command', async () => {
+  const {A,run}=await setup()
+  await run(A,'open')
+  await run(A,'pick',{id:far('home')})
+  const before=A.plugin.remoteSent.length
+  const result=await A.ui('draft',{text:'local edit'})
+  if (process.env.KETTU_VERSION === 'v0.1.108') assert.equal(result.error.code,'draft_unavailable')
+  else assert.deepEqual(A.plugin.opened,[{kind:'compose',text:'local edit',project:null,focus:true}])
+  assert.doesNotMatch(JSON.stringify(A.plugin.remoteSent.slice(before)),/local edit/)
+})
+
+test('an over-limit edit leaves the saved room intact and reports the error to both pages', async () => {
+  const {A,B,run,restartB} = await setup()
+  const room = B.room('home')
+  // Simulate a large legacy history, within the per-value limit before the edit.
+  const tools = Array.from({length:32},()=>({name:'x'.repeat(80),status:'ok',detail:'y'.repeat(80)}))
+  room.log = Array.from({length:159},(_,i)=>({id:i+1,at:i,who:'Rex',tag:'rex',kind:'bot',text:'ok',tools}))
+  room.seq = room.log.length
+  const remaining = 1024*1024 - 4096 - JSON.stringify(room).length
+  assert.ok(remaining > 500 && remaining < room.log.length*300)
+  for (const row of room.log) row.text += 'x'.repeat(Math.floor((remaining-500)/room.log.length))
+  const owner = restartB()
+  const memory = {text:'z'.repeat(1500),opId:'local-1'}
+  await owner.ui('open')
+  const tooBig = await owner.ui('memory',memory)
+  assert.equal(tooBig.error?.code,'storage_full')
+  assert.equal(tooBig.opId,'local-1')
+  assert.equal(owner.room('home').memory,'')
+  await run(A,'open')
+  await run(A,'pick',{id:far('home')})
+  const {ack} = await run(A,'memory',{...memory,opId:'remote-2'})
+  assert.equal(ack.error?.code,'storage_full')
+  assert.equal(ack.opId,'remote-2')
+  assert.equal(owner.room('home').memory,'')
+  assert.equal((await run(A,'memory',{text:'small'})).ack.done,'memory')
+  assert.equal(owner.room('home').memory,'small')
 })

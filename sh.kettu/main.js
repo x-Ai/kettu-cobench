@@ -15,12 +15,16 @@ const LIMIT_BOUNDS = {
 const SUBMIT_TIMEOUT_MS = 120000
 // A delivery receipt or a queue change may precede its history update.
 const TURN_SYNC_MS = 10000
+// Reserve room for the target and the bridge envelope (1 MiB per call).
+const PAGE_LIMIT = 960 * 1024
+const STORAGE_LIMIT = 1024 * 1024 - 4096
 const REMOTE_JOB_TTL_MS = 1200000
 const clip = (s,n) => s.slice(0,n).replace(/[\uD800-\uDBFF]$/, '')
 const cap = (s,n) => typeof s === 'string' ? clip(s.trim(), n) : ''
 const copy=x=>JSON.parse(JSON.stringify(x))
 const idOf=(host,id)=>JSON.stringify([host,id])
 const uid=()=>kettu.call('random.bytes',12)
+/** @type {import('../types/groups').ExecutionMode} */
 let defaultExecutionMode = 'work'
 const validLimit=(key,value)=>{
   const bounds=LIMIT_BOUNDS[key]
@@ -71,6 +75,7 @@ async function loadSettings() {
   if (EXECUTION_MODES.includes(next.defaultExecutionMode)) defaultExecutionMode = next.defaultExecutionMode
   globalSettings = next
 }
+/** @param {string | import('../types/groups').RoomOptions} [options] */
 const rec=(n,title,options = {})=>{
   const executionMode = typeof options === 'string'
     ? options
@@ -90,6 +95,7 @@ let db, roster=[], hosts=[], peers=[], scan='', warning=null, rosterKnown=false,
 const botDefaults = new Map()
 const EFFORTS = ['off','none','minimal','low','medium','high','xhigh','max']
 let workspaceProjects = [], recentProjects = [], mcpServers = [], sessionDegradedNotified = false
+/** @type {import('../types/groups').ModelCatalog} */
 let modelCatalog = {fetchedAt:0, agents:[], providers:[]}
 const capabilities = {
   canReadProjects:false, canReadProjectPaths:false, canAddProject:true,
@@ -228,6 +234,12 @@ const messages = {
   hosts_unavailable: ['配对电脑列表暂时不可用，本机的 Bot 仍然可以用。', 'Paired computers are unavailable. Bots on this computer still work.'],
   scan_failed: ['部分电脑没有响应，请确认对方已安装相同插件并开启共享。', 'Some computers did not respond. Check that they have this plugin and sharing is on.'],
   storage_read: ['读不到群聊记录。请重新加载插件后再试。', 'Could not read group history. Reload the plugin and try again.'],
+  storage_full: ['群聊数据过大，本次更改未保存。请减少自定义头像或清理不需要的记录后再试。', 'Group data is too large to save. Remove unused photos or history and try again.'],
+  page_compact: ['内容较多，当前页面已精简显示。完整记录仍保存在群所在的电脑上。', 'Showing a smaller view. Full history remains on the computer hosting this group.'],
+  page_full: ['页面数据过大，无法刷新。请重新打开群聊核对结果。', 'The page is too large to refresh. Reopen the group to check the result.'],
+  far_busy: ['{name} 消息积压，请稍后核对群聊再试。', '{name} is busy. Check the group before retrying.'],
+  draft_unavailable: ['无法打开新会话草稿。请复制下方文字，或检查 Kettu 版本和项目是否可用。', 'Could not open the draft. Copy the text, or check the Kettu version and project.'],
+  draft_text: ['草稿内容不能为空，且不能超过 100000 个字符。', 'Enter between 1 and 100,000 characters for the draft.'],
   storage_write: ['群聊记录保存失败。请重新打开群聊后重试。', 'Could not save group history. Reopen the group and try again.'],
   missing_group: ['找不到这个群聊。请从群聊列表重新选择。', 'Group not found. Pick another group from Groups.'],
   switched: ['群聊已切换，请重试。', 'The group changed. Try again.'],
@@ -721,10 +733,12 @@ function enqueue(fn) {
         const index = await kettu.call('storage.get', STORE)
         if (index == null) db = {schemaVersion:2,rooms:[rec('home','我的群聊')],selected:'home',shared:[],jobs:[]}
         else {
+          if (typeof index !== 'object' || !('rooms' in index) || !Array.isArray(index.rooms)) throw problem('storage_read')
           const rooms = []
           for (const id of index.rooms) {
             const rawRoom = await kettu.call('storage.get', STORE+'-'+id)
-            if (!rawRoom || !Array.isArray(rawRoom.people) || !Array.isArray(rawRoom.log) ||
+            if (!rawRoom || typeof rawRoom !== 'object' || !('people' in rawRoom && 'log' in rawRoom && 'pending' in rawRoom) ||
+                !Array.isArray(rawRoom.people) || !Array.isArray(rawRoom.log) ||
                 !Array.isArray(rawRoom.pending)) throw problem('storage_read')
             const room = migrateRoom(rawRoom)
             reserveBroadcast(room)
@@ -760,19 +774,28 @@ async function markSeen(r, seq) {
 }
 async function persist() {
   try {
-    for(const r of db.rooms){
-      const value=JSON.stringify(r)
-      if(saved.get(r.id)===value)continue
-      await kettu.call('storage.set',STORE+'-'+r.id,r)
-      saved.set(r.id,value)
+    // Preflight every changed value before writing any room. The index still
+    // goes last so a new room cannot be referenced before it exists.
+    const changes = []
+    function stage(id, data) {
+      const value = JSON.stringify(data)
+      if (saved.get(id) === value) return
+      requireInput(value.length <= STORAGE_LIMIT, 'storage_full')
+      changes.push({id, data, value})
     }
-    const index={...db,rooms:db.rooms.map(r=>r.id)},value=JSON.stringify(index)
-    if(saved.get(STORE)!==value){
-      await kettu.call('storage.set',STORE,index)
-      saved.set(STORE,value)
+    for (const r of db.rooms) stage(r.id, r)
+    stage(STORE, {...db,rooms:db.rooms.map(r=>r.id)})
+    for (const {id,data,value} of changes) {
+      await kettu.call('storage.set',id === STORE ? STORE : STORE+'-'+id,data)
+      saved.set(id,value)
     }
     await updateBadge()
-  }catch(e){saved.clear();db=null;throw problem('storage_write')}
+  }catch(e){
+    saved.clear()
+    db=null
+    if (e.problem?.code === 'storage_full') throw e
+    throw problem('storage_write')
+  }
 }
 function schedule(){
   if (!db?.rooms.some(r => r.active || r.pending.length)) {
@@ -1179,7 +1202,9 @@ function farEntry(from, m) {
     out.source = m.source === SELF ? hostName(from) : selfId && host === selfId ? SELF : clip(m.source,60)
   }
   if (out.e) {
-    const a = out.a = {}, given = m.a && typeof m.a === 'object' ? m.a : {}
+    /** @type {Record<string, unknown>} */
+    const a = out.a = {}
+    const given = m.a && typeof m.a === 'object' ? m.a : {}
     for (const key of ['tag','mode','reason','detail','path','model']) if (typeof given[key] === 'string') a[key] = clip(given[key],300)
     for (const key of ['maxRounds','maxMessages','minutes']) if (Number.isSafeInteger(given[key]) && given[key] >= 0) a[key] = given[key]
     if (out.e === 'picked' || Array.isArray(given.tags)) a.tags = strs(given.tags)
@@ -1241,7 +1266,8 @@ function farShown() {
   const h = hosts.find(x => x.id === host), entry = far.get(host)
   if (h?.online && entry?.state === 'ok' && farRoom?.room && farRoom.host === host && farRoom.id === id) {
     return {room:{...farRoom.room, log:farRoom.log || []}, round:farRoom.round,
-      far:{host, name:h.name, bots:farRoom.bots || [], hosts:farRoom.hosts || []}}
+      far:{host, name:h.name, bots:farRoom.bots || [], hosts:farRoom.hosts || [],
+        compact:!!(farRoom.logCompact || farRoom.botsCompact)}}
   }
   // Before the first list of paired computers, a missing one is not yet known to be unpaired.
   const away = !h ? (hostsKnown ? 'unpaired' : 'loading') : !h.online ? 'offline' : ['denied','silent'].includes(entry?.state) ? entry.state : 'loading'
@@ -1310,10 +1336,10 @@ async function forward(m, frame) {
     return
   }
   const key = await uid()
-  asks.set(key,{host, frame, ...(m.type === 'send' && {client:m.client ?? ''}),
-    timer:setTimeout(() => enqueue(() => failAsk(key,'far_silent')).catch(() => {}),8500)})
+  asks.set(key,{host, frame, ...receipt(m), ...(m.type === 'send' && {client:m.client ?? ''}),
+    timer:setTimeout(() => enqueue(() => failAsk(key,'far_silent')).catch(() => {}),20000)})
   return new Outside(sendPeer(host,{op:'page', key, room:id, m:carry, have:farHave(host)})
-    .catch(() => enqueue(() => failAsk(key,'far_offline')).catch(() => {})))
+    .catch(e => enqueue(() => failAsk(key,peerBusy(e) ? 'far_busy' : 'far_offline')).catch(() => {})))
 }
 // The page that asked is told why its command did not get through.
 function failAsk(key, code) {
@@ -1322,7 +1348,7 @@ function failAsk(key, code) {
   clearTimeout(ask.timer)
   asks.delete(key)
   const error = {code, a:{name:hostName(ask.host)}, ...('client' in ask && {client:ask.client})}
-  return publish({error},ask.frame)
+  return publish({error,...receipt(ask)},ask.frame)
 }
 // A paired computer answered, or tells what changed while this one is looking.
 async function farIn(from, p) {
@@ -1350,10 +1376,12 @@ async function farIn(from, p) {
     } else if (here && p.of === here) {
       if (farRoom?.host !== from || farRoom.id !== here) farRoom = {host:from, id:here, sig:{}}
       if (Array.isArray(p.log)) {
+        farRoom.logCompact = p.compact === true
         farRoom.log = p.log.slice(-160).map(m => farEntry(from,m)).filter(Boolean)
         farRoom.sig.log = sig.log
       }
       if (p.bots && Array.isArray(p.bots.bots) && Array.isArray(p.bots.hosts)) {
+        farRoom.botsCompact = p.compact === true || p.bots.bots.length > 400
         farRoom.bots = p.bots.bots.slice(0,400).map(b => farCard(from,b)).filter(Boolean)
         farRoom.hosts = p.bots.hosts.slice(0,40).filter(h => h && typeof h.id === 'string' && h.id !== selfId)
           .map(h => ({id:clip(h.id,160), name:str(h.name,60) || clip(h.id,160), online:h.online === true, found:Number.isSafeInteger(h.found) ? h.found : undefined}))
@@ -1373,7 +1401,7 @@ async function farIn(from, p) {
   clearTimeout(ask.timer)
   asks.delete(p.key)
   const extra = farExtra(p.extra)
-  return publish(extra, extra.error ? ask.frame : undefined)
+  return publish({...extra, ...receipt(ask)}, extra.error ? ask.frame : undefined)
 }
 
 // ── This computer's groups, as the pages of paired computers see them ──────────────────
@@ -1394,8 +1422,7 @@ function guestView(r) {
     delete round.current.model
   }
   room.avatar = plain(room.avatar)
-  room.projectName = project?.name || ''
-  room.hasProject = !!project
+  Object.assign(room, {projectName:project?.name || '', hasProject:!!project})
   room.people = room.people.map(({originalAvatar, customized, workspace: _w, resolvedWorkspace: _rw, resolvedModel: _rm, sessionBinding: _sb, ...b}) =>
     ({...b, avatar:b.avatar?.kind === 'photo' ? originalAvatar ?? null : b.avatar}))
   return {room, round, log:log.map(({sid, native, workspace: _mw, ...m}) => m)}
@@ -1433,18 +1460,24 @@ function guestState(w) {
   const {room, round, log} = guestView(r)
   part('view',{room, round})
   part('log',log,[r.id, r.seq, r.log.length, r.log[0]?.id].join('.'))
-  part('bots',{bots:fit(available(),true), hosts:hostsFound()})
-  if (out.log) out.log = fit(out.log)
+  const all = available()
+  const bots = fit(all,true)
+  part('bots',{bots, hosts:hostsFound().slice(0,40)})
+  if (out.bots && (bots !== all || hosts.length > 40)) out.botsCompact = true
+  if (out.log) {
+    out.log = fit(out.log)
+    if (out.log !== log) out.logCompact = true
+  }
   return out
 }
 // The transcript and the list for invitations go ahead in messages of their own. What
 // a guest asked is answered even when nothing changed, so that it knows this computer is there.
 function guestSend(host, w, head) {
-  const {log, bots, sig, ...rest} = guestState(w)
+  const {log, bots, sig, logCompact, botsCompact, ...rest} = guestState(w)
   const {log:logMark, bots:botsMark, ...marks} = sig
   const sends = []
-  if (log) sends.push({log, sig:{log:logMark}})
-  if (bots) sends.push({bots, sig:{bots:botsMark}})
+  if (log) sends.push({log, sig:{log:logMark}, ...(logCompact && {compact:true})})
+  if (bots) sends.push({bots, sig:{bots:botsMark}, ...(botsCompact && {compact:true})})
   if (head || sends.length || Object.keys(rest).length) sends.push({...head, ...rest, sig:marks})
   return Promise.all(sends.map(part => sendPeer(host,{op:'state', of:w.room, ...part})))
     .catch(() => { watchers.delete(host) })
@@ -1475,8 +1508,13 @@ async function serveGuest(from, p) {
     try {
       ({extra, task} = await guestAct(byId(w.room),p.m))
     } catch (e) {
-      if (!db) throw e
+      // A failed write invalidates the cache. Send just the failure receipt
+      // and let the next watch reload state, without showing unsaved edits.
       extra = {error:pageError(p.m,e)}
+      if (!db) {
+        watchers.delete(from)
+        return new Outside(sendPeer(from,{op:'state',key,extra}).catch(() => {}))
+      }
     } finally {
       quiet = ''
     }
@@ -1515,9 +1553,45 @@ async function guestAct(r, m) {
     requireInput(changeResult,'far_only')
   }
   await commit()
-  return {extra:{done:m.type, ...(changeResult?.notice && {notice:changeResult.notice})}}
+  return {extra:changeReceipt(m,changeResult)}
 }
 
+/** @returns {import('../types/groups').PageReceipt} */
+function changeReceipt(command, result) {
+  return {done:command.type, ...receipt(command), ...(result?.notice && {notice:result.notice})}
+}
+
+function receipt(command) {
+  return typeof command?.opId === 'string' && /^[a-z0-9-]{1,64}$/.test(command.opId) ? {opId:command.opId} : {}
+}
+
+// Reduce a copy for the page only. Never delete history, binding information
+// or the stored photo to make a notification fit.
+function pageSnapshot(msg) {
+  const fits = () => {
+    const json = JSON.stringify(msg)
+    return json.length <= PAGE_LIMIT / 3 || (json.length <= PAGE_LIMIT && bytes(json) <= PAGE_LIMIT)
+  }
+  if (fits()) return msg
+  msg.warning ||= {code:'page_compact',a:{}}
+  msg.groups = msg.groups.map(g => ({...g, avatar:plain(g.avatar),
+    last:g.last && {...g.last, text:clip(g.last.text,240)}}))
+  msg.room.log = msg.room.log.map(({tools,thinking,...row}) => row)
+  if (fits()) return msg
+  msg.bots = fit(msg.bots,true)
+  if (msg.far) msg.far.bots = fit(msg.far.bots,true)
+  if (fits()) return msg
+  msg.models = {agents:[],providers:[],fetchedAt:0}
+  msg.projects = fit(msg.projects,true)
+  msg.room.people = msg.room.people.map(b => b.avatar?.kind === 'photo'
+    ? {...b, avatar:b.originalAvatar || null} : b)
+  if (fits()) return msg
+  msg.room.log = fit(msg.room.log,false)
+  if (fits()) return msg
+  // A committed operation must still be acknowledged even if no view fits.
+  const {opId,done,accepted,error,notice} = msg
+  return {opId,done,accepted,notice,error,refreshNeeded:true}
+}
 async function publish(extra = {}, frame) {
   const r = currentRoom()
   const msg = {
@@ -1530,9 +1604,10 @@ async function publish(extra = {}, frame) {
     mcpServers,
     capabilities: {...capabilities, canDriveSessions:!!capabilities.canDriveSessions && sessionToolsAvailable},
     defaults: {executionMode: defaultExecutionMode, limits: defaultLimits()},
-    warning, ...extra
+    receipts:true, warning, ...extra
   }
-  try { await kettu.call('ui.postMessage', msg, frame ? {frame} : {view:'room'}) }
+  if ('far' in msg && msg.far?.compact) msg.warning ||= {code:'page_compact',a:{}}
+  try { await kettu.call('ui.postMessage', pageSnapshot(msg), frame ? {frame} : {view:'room'}) }
   finally { tell() }
 }
 async function notifyViews(extra = {}) {
@@ -1619,7 +1694,10 @@ function route(r){
     if (g.active) return advance(g)
   })
   kettu.call('models.ask',{prompt,format:'json',schema:{type:'object',properties:{tags:{type:'array',items:{type:'string'}}},required:['tags']}})
-    .then(v=>finish(v?.json?.tags,false),()=>finish([],true)).catch(()=>{})
+    .then(value => {
+      const json = value?.json
+      return finish(json && typeof json === 'object' && 'tags' in json ? json.tags : [],false)
+    },()=>finish([],true)).catch(()=>{})
 }
 // ── Dual-engine tool/skills/MCP execution helpers ─────────────────────────────────────
 function executionModeToPermissionMode(room, local) {
@@ -1976,7 +2054,7 @@ async function stopTarget(r, job, id) {
     const bot = member(r,job.tag)
     if (bot?.host !== SELF || !job.request) return
     const work = await result(bot.id,job.request,true)
-    if (work.workSid !== id || !['running','waiting_user'].includes(work.status)) return
+    if (!('workSid' in work) || work.workSid !== id || !['running','waiting_user'].includes(work.status)) return
   } else {
     if (!Number.isSafeInteger(job.turnBaseline) || job.turnBaseline < 0 || !job.key) return
     const queue = await kettu.call('sessions.queue', {id})
@@ -2343,13 +2421,11 @@ async function begin(r){
   }
   const token=await uid()
   const limits=resolveRoomLimits(r)
-  const a=r.active={token,seq:q.seq,ticket:q.ticket||'',ownerTag:q.from||'',question:q.text,queue:q.tags.map(tag=>({tag,depth:0})),sent:0,delivered:0,
-    limit:limits.maxMessages,maxRounds:limits.maxRounds,phase:q.tags.length?'next':'routing',since:now()}
   let mode = q.tags.length ? 'mention' : 'model'
   if (!q.from && everyone(q.text, mentions(q.text))) mode = 'all'
-  a.route = {mode:q.mode || mode, tags:q.tags}
-  a.done = []
-  a.failed = []
+  const a=r.active={token,seq:q.seq,ticket:q.ticket||'',ownerTag:q.from||'',question:q.text,queue:q.tags.map(tag=>({tag,depth:0})),sent:0,delivered:0,
+    limit:limits.maxMessages,maxRounds:limits.maxRounds,phase:q.tags.length?'next':'routing',since:now(),
+    route:{mode:q.mode || mode, tags:q.tags},done:[],failed:[]}
   r.note=q.mode==='lead'?'已交给默认接单成员':q.tags.length?'已点名':'正在按职责匹配…'
   await commit()
   if(a.phase==='routing')route(r)
@@ -2389,8 +2465,21 @@ kettu.on('session.activityChanged', handleSessionEvent)
 // A job never carries tool names, Kettu request IDs, permission modes or roster edits over the wire.
 // What the page of a paired computer asks for a group is a path of its own: see serveGuest.
 function allowed(h,id){return db.shared.some(x=>x.host===h&&x.id===id)}
-function sendPeer(hostId,payload){
-  return kettu.call('remote.stream.send',{hostId,channel:CHANNEL,payload})
+function peerBusy(error) {
+  return error?.code === 'busy' || /\bbusy\b/i.test(error?.message || '')
+}
+async function sendPeer(hostId,payload){
+  const send = () => kettu.call('remote.stream.send',{hostId,channel:CHANNEL,payload})
+  try { return await send() }
+  catch (error) {
+    // Only discovery is safe to replay. A mutation may already have arrived.
+    if (!peerBusy(error) || !['watch','list'].includes(payload.op)) throw error
+    await new Promise(resolve => setTimeout(resolve, 500))
+    if (!hosts.some(h => h.id === hostId && h.online) ||
+      (payload.op === 'list' ? scan !== payload.key :
+        (db?.remote?.host === hostId ? db.remote.id : null) !== payload.room)) return
+    return send()
+  }
 }
 // Explicit null switches an animal to the image fallback. Missing or invalid
 // descriptors from older peers must not erase a previously verified avatar.
@@ -2522,18 +2611,19 @@ async function readSharedResult(job) {
     // Read once more at delivery in case the Bot changed during the turn.
     try {
       const bot = (await readLocal()).find(b => b.id === job.id)
-      if (bot) data.avatar = bot.avatar
+      if (bot) return {...data, avatar:bot.avatar}
     } catch { /* The answer is still valid without this optional field. */ }
   }
   return data
 }
 kettu.on('remote.message',({channel,fromHostId,payload})=>{
-  if(channel===CHANNEL&&payload?.op==='helpReply'){
+  if (channel !== CHANNEL || !payload || typeof payload !== 'object' || !('op' in payload)) return
+  if (payload.op === 'helpReply' && 'key' in payload) {
     const waiting=replies.get(payload.key)
     if(waiting?.host===fromHostId)waiting.done(payload)
     return
   }
-  if(channel===CHANNEL)return enqueue(()=>remote(fromHostId,payload))
+  return enqueue(()=>remote(fromHostId,payload))
 })
 function check(condition,reason){if(!condition)throw Error(reason)}
 function messageInput(r, value) {
@@ -2628,6 +2718,7 @@ async function removeMember(r,key) {
     system(r, 'lead_cleared', {tag:b.tag, mode:r.replyMode || 'auto'})
   }
 }
+/** @param {import('../types/groups').RoomOptions & {project?:import('../types/groups').ProjectBinding, projectKey?:string, workspace?:string}} [options] */
 async function newRoom(title,keys = [],options = {}) {
   const name=cap(title,32);requireInput(name,'name_required')
   requireInput(db.rooms.length<20,'group_limit')
@@ -2826,7 +2917,7 @@ async function ui({view,message:m,frame}){
   if(m.type==='open'||m.type==='scan'){
     if (m.type==='scan' && db.remote) sendPeer(db.remote.host,{op:'page',room:db.remote.id,m:{type:'scan'}}).catch(() => {})
     await discover(m.type==='scan',true)
-    return publish({},frame)
+    return publish(receipt(m),frame)
   }
   if(m.type==='pick'){
     const at = spot(m.id), moved = at || db.remote
@@ -2838,7 +2929,7 @@ async function ui({view,message:m,frame}){
       delete db.remote
     }
     farRoom = null
-    await commit()
+    await commit(receipt(m))
     // The other computer starts or stops sending the group that was opened or left.
     if (moved) await reach(true)
     return
@@ -2846,11 +2937,21 @@ async function ui({view,message:m,frame}){
   // What belongs to this computer stays here, whichever group is open.
   const own = ['create','add_project_and_create','open_project_room','refresh_catalog','share','guest'].includes(m.type)
   requireInput(m.room===(db.remote ? idOf(db.remote.host,db.remote.id) : r.id),'switched')
+  if (m.type === 'draft') {
+    // The editable preview belongs to this page. Never forward it to a peer,
+    // persist it, or send it into a session. Kettu handles draft conflicts.
+    requireInput(db.remote ? !farShown().room.away : r.id, 'missing_group')
+    requireInput(typeof m.text === 'string' && m.text.trim() && m.text.length <= 100000,'draft_text')
+    try {
+      await kettu.call('ui.compose', {text:m.text, project:db.remote ? null : r.project?.key || null})
+    } catch { throw problem('draft_unavailable') }
+    return kettu.call('ui.postMessage', {done:m.type,...receipt(m)}, {frame})
+  }
   if (db.remote && !own) return forward(m,frame)
   requireInput(r.id || own,'missing_group')
   if (m.type === 'refresh_catalog') {
     await refreshWorkspaceCatalog()
-    return publish({done:m.type}, frame)
+    return publish({done:m.type,...receipt(m)}, frame)
   }
   if (m.type === 'focus') {
     const sid = m.id != null ? r.log.find(item => item.kind === 'bot' && item.id === m.id)?.sid :
@@ -2913,13 +3014,13 @@ async function ui({view,message:m,frame}){
     changeResult = await change(r,m)
     if (!changeResult) return
   }
-  await commit({done:m.type, ...(changeResult?.notice && {notice:changeResult.notice})})
+  await commit(changeReceipt(m,changeResult))
 }
 kettu.on('settings.changed', ({ key, value }) => {
   if (!['defaultExecutionMode', 'defaultMaxRounds', 'defaultMaxMessages', 'defaultTurnTimeoutMinutes', 'autoCreateForNewProject'].includes(key)) return
   return enqueue(async () => {
     globalSettings = { ...(globalSettings || {}), [key]: value }
-    if (key === 'defaultExecutionMode' && EXECUTION_MODES.includes(value)) defaultExecutionMode = value
+    if (key === 'defaultExecutionMode' && (value === 'work' || value === 'discuss')) defaultExecutionMode = value
     await publish({ sync: true })
   }).catch(() => {})
 })
@@ -2978,7 +3079,8 @@ kettu.on('workspace.changed', event => enqueue(async () => {
   await publish({ sync: true })
 }))
 kettu.on('ui.message', event => {
-  if (event.view === 'room' && event.message?.type === 'sync') {
+  const msg = event.message
+  if (event.view === 'room' && msg && typeof msg === 'object' && 'type' in msg && msg.type === 'sync') {
     return enqueue(async () => {
       // A visible page also keeps the groups of paired computers coming.
       if (await reach(false)) await publish({sync:true})
@@ -2990,9 +3092,9 @@ kettu.on('ui.message', event => {
       return await ui(event)
     } catch (e) {
       if (!db || (db.rooms.length && !byId(db.selected))) throw e
-      await publish({error:pageError(event.message, e)}, event.frame)
+      await publish({error:pageError(event.message, e), ...receipt(event.message)}, event.frame)
     }
-  }).catch(e => kettu.call('ui.postMessage', {error:pageError(event.message, e)}, {frame:event.frame}))
+  }).catch(e => kettu.call('ui.postMessage', {error:pageError(event.message, e), ...receipt(event.message)}, {frame:event.frame}))
 })
 
 function pageError(message, e) {
@@ -3269,7 +3371,7 @@ async function nativePost(r, values, locale) {
 kettu.on('view.action', ({view, action, params, values, row, locale}) => nativeRequest(locale, async () => {
   try {
     if (view === 'new-group' && action === 'create') {
-      const room = await newRoom(values?.title, [], {workspace: values?.workspace})
+      const room = await newRoom(values?.title, [], {workspace: normalizeWorkspacePath(values?.workspace)})
       if (!byId(db.selected)) db.selected = room.id
       await commit()
       return {open:openView('history',room.id)}

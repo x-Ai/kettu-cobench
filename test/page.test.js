@@ -754,7 +754,7 @@ for (const [current, mode] of [['discuss','work'], ['work','discuss']]) {
     await w.ui('open')
     await w.ui('room_execution', {executionMode:current})
     const existing = await w.ui('room_limits', {limits:{maxRounds:2, maxMessages:4, turnTimeoutMinutes:5}})
-    const {ui, dialog, sent, ack} = page(ctx, 'create')
+    const {ui, dialog, sent} = page(ctx, 'create')
     ui.data = existing
     const form = dialog()
     assert.equal(key(form,mode).attrs['aria-pressed'], 'true')
@@ -766,7 +766,7 @@ for (const [current, mode] of [['discuss','work'], ['work','discuss']]) {
     const created = await w.ui('create', sent[0])
     assert.equal(created.room.executionMode, mode)
     assert.deepEqual(created.room.limits, existing.defaults.limits)
-    ack('create')
+    assert.equal(ui.ops.receive(created), true)
     ui.data = created
     ui.dialog = {type:'create', room:created.room.id, name:'Custom', query:''}
     click(key(dialog(),current))
@@ -797,4 +797,55 @@ test('a member config receipt only closes the draft whose workspace was saved', 
   assert.equal(workspace().attrs.value, '/second')
   click(button(key(panel(),'a'),'保存'))
   assert.equal(sent[1].workspace, '/second')
+})
+
+test('draft preview contains just speaker names and chat text and keeps edits through sync', ctx => {
+  const {ui,room,dialog,sent} = page(ctx,'draft')
+  room.log = [
+    {kind:'system',text:'private notification'},
+    {kind:'owner',text:'hello',client:'private id'},
+    {kind:'bot',who:'Ada',text:'hello back',thinking:'private',sid:'private',tools:[{name:'secret'}]}
+  ]
+  const field = () => id(dialog(),'draftText')
+  assert.equal(field().attrs.value,t('me')+'\nhello\n\nAda\nhello back')
+  input(field(),'  ')
+  assert.equal(button(dialog(),t('draftOpen')).attrs.disabled,true)
+  input(field(),'edited\n/fix')
+  room.log.push({kind:'bot',who:'Ben',text:'late'})
+  assert.equal(field().attrs.value,'edited\n/fix')
+  assert.deepEqual(sent,[])
+  click(button(dialog(),t('draftOpen')))
+  assert.deepEqual(sent,[{type:'draft',text:'edited\n/fix',room:'home'}])
+  ui.ops.receive({error:{code:'draft_unavailable'}})
+  assert.equal(field().attrs.value,'edited\n/fix')
+  assert.ok(!button(dialog(),t('copyText')).attrs.disabled)
+  assert.ok(text(dialog()).includes(t('draft_unavailable')))
+})
+
+test('draft copy uses the edited text and selects it for manual copy if the clipboard is blocked', async ctx => {
+  const {room,dialog,sent} = page(ctx,'draft')
+  room.log = [{kind:'owner',text:'original'}]
+  input(id(dialog(),'draftText'),'edited')
+  const writes = []
+  let selected = false
+  class Field { select() { selected = true } }
+  const clipboard = {async writeText(value) { writes.push(value) }}
+  for (const [key,value] of Object.entries({
+    navigator:{clipboard},HTMLTextAreaElement:Field,document:{querySelector:() => new Field()}
+  })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis,key)
+    Object.defineProperty(globalThis,key,{configurable:true,value})
+    ctx.after(() => {
+      if (previous) Object.defineProperty(globalThis,key,previous)
+      else delete globalThis[key]
+    })
+  }
+  await click(button(dialog(),t('copyText')))
+  assert.deepEqual(writes,['edited'])
+  assert.ok(text(dialog()).includes(t('copiedText')))
+  clipboard.writeText = async () => { throw Error('clipboard blocked') }
+  await click(button(dialog(),t('copyText')))
+  assert.equal(selected,true)
+  assert.ok(text(dialog()).includes(t('copyManually')))
+  assert.deepEqual(sent,[])
 })

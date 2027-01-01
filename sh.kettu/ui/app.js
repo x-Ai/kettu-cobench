@@ -11,11 +11,11 @@ import { outbox, cachedTranscript, rememberScroll } from './chat.js'
 import { composer } from './compose.js'
 import { infoPanel } from './panel.js'
 import { dialogContent } from './dialogs.js'
-import { operations } from './actions.js'
+import { operations, ACK_MS } from './actions.js'
 
 const narrow = matchMedia('(max-width: 720px)')
 const app = byId('app')
-const modal = byId('dialog')
+const modal = /** @type {HTMLDialogElement} */ (byId('dialog'))
 const ui = {
   data:null, error:null, rail:false, info:false, tab:'people', more:false, dismissedProjects:new Set(),
   draw, closeSide, showInfo, openDialog, closeDialog
@@ -37,7 +37,7 @@ function connect() {
   connectionTimer = setTimeout(() => {
     ui.error = {code:'no_response'}
     draw()
-  }, 8000)
+  }, ACK_MS)
   try { kettu.postMessage({type:'open'}) }
   catch {
     clearTimeout(connectionTimer)
@@ -47,7 +47,7 @@ function connect() {
 }
 
 function receive(msg) {
-  if (msg.room || msg.error) clearTimeout(connectionTimer)
+  if (msg.room || msg.error || msg.refreshNeeded) clearTimeout(connectionTimer)
   if (msg.room) {
     avatars.update(msg)
     if (!msg.room.id) {
@@ -57,10 +57,11 @@ function receive(msg) {
       messages = cachedTranscript(ui)
     }
     ui.data = msg
-    if (ui.error?.code === 'no_response' || !app.querySelector('#chat')) ui.error = null
+    if (['no_response','page_full'].includes(ui.error?.code) || !app.querySelector('#chat')) ui.error = null
   }
   ui.outbox.receive(msg)
   const handled = ops.receive(msg)
+  if (msg.refreshNeeded) ui.error = {code:'page_full'}
   if (msg.error && !handled && (!ui.data || msg.error.client == null)) {
     ui.error = msg.error
   }
@@ -92,7 +93,8 @@ function openDialog(type, opener, member) {
   ops.clear('dialog')
   draw()
   modal.showModal()
-  modal.querySelector('.avatar-modes [aria-pressed=true],input:not([hidden])')?.focus()
+  const field = modal.querySelector('.avatar-modes [aria-pressed=true],input:not([hidden]),#draftText')
+  if (field instanceof HTMLElement) field.focus()
 }
 function closeDialog() {
   modal.close()
@@ -237,6 +239,8 @@ function header(room) {
         {id:'more','aria-expanded':String(ui.more)})),
     ui.rail && groupDropdown(),
     !room.away && ui.more && h('div',{class:'menu options',id:'options',role:'menu'},
+      optionItem('draft','draftSub','note',() => openDialog('draft',byId('more')),'',
+        {disabled:!room.log.some(m => m.kind !== 'system' && m.text?.trim())}),
       optionItem('sharing','sharingSub','share',() => openDialog('sharing',byId('more'))),
       optionItem('refresh','refreshSub','reload',() => {
         ui.more = false
@@ -248,6 +252,8 @@ function header(room) {
 
 function alertBox(error, warning = false) {
   if (!error) return null
+  if (warning && error.code === 'page_compact') return h('div',{key:'warning',class:'banner',role:'status'},
+    icon('note'),span('grow',reason(error)))
   return h('div',{key:warning ? 'warning' : 'error',class:warning ? 'banner' : 'banner bad',role:'alert'},
     icon('alert'), span('grow', reason(error)),
     warning ? button('retry','reload',() => ops.run('refresh',[{type:'open'}]),'sm',ops.attrs('refresh'))
@@ -339,6 +345,7 @@ document.addEventListener('keydown', e => {
   } else if (ui.rail || ui.info) closeSide()
 })
 document.addEventListener('pointerdown', e => {
+  if (!(e.target instanceof Element)) return
   if (ui.more && !e.target.closest('#options,#more')) {
     ui.more = false
     draw()

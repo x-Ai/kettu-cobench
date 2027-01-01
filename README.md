@@ -29,6 +29,7 @@ Multi-Bot project collaboration workbench for [Kettu](https://www.kettu.sh) — 
 3. Use `@handle` or `@all` to address Bots, or post directly to use the group's routing rule.
 4. Set execution mode (`Work` / `Discuss`), round/message limits, and per-turn timeout under **Members › Group settings**.
 5. Control cross-host group visibility and Bot sharing under **Sharing**.
+6. Choose **More › Create session draft** to review and edit the speaker names and messages displayed in this group. On Kettu ≥ 0.1.111, **Open draft** prefills a new session without sending anything. If you already have a draft, Kettu lets you append, replace or cancel. On older versions use **Copy** and paste manually. Drafts from paired groups open locally.
 
 ## Permissions
 
@@ -50,15 +51,19 @@ Multi-Bot project collaboration workbench for [Kettu](https://www.kettu.sh) — 
 - Local history can include tool inputs and outputs. CoBench shares only a verified reply and tool names and statuses. Check the original session if a message joined someone else's turn or a turn with tools can no longer be matched to the latest reply.
 - After a queued message disappears, CoBench allows 10 seconds for history to sync. If it still cannot identify a separate turn, it reports the uncertainty and moves on, even with the timeout set to 0. Stopping a queued message withdraws only that message. If ownership is unclear or other messages are queued, the group stops waiting and leaves the session alone.
 - CoBench adds a turn identifier to local session prompts. Keep it when sending a held message. Finish pending turns before upgrading or rolling back. If a previous version left a submission without a verifiable turn, check the session before sending again. Existing group data requires no conversion.
+- The page waits up to 30 seconds for confirmation. Check the group before retrying. Retrying a message keeps its original ID. If a peer is busy, only group and Bot discovery retry once automatically. Saves and sends require an explicit retry.
+- A large group can trigger a smaller view that omits photos, tool details, some choices or older messages. Saved history stays intact. If a change exceeds the storage limit, remove unused photos or history and try again.
 
 ## Development tests
 
-Use Node.js 22 or later from the repository root. The first run for each release fetches the official [Kettu test harness](https://github.com/KettuAI/Kettu/tree/v0.2.3/packages/plugin-api) and tool table from GitHub. `testing/sdk.js` pins each commit and checks Git blob IDs before loading the cache under `node_modules/.cobench/`. This is a test-only dependency.
+Use Node.js 22 or later from the repository root. The first run for each release fetches the official [Kettu test harness](https://github.com/KettuAI/Kettu/tree/v0.2.3/packages/plugin-api) and tool table from GitHub. `testing/sdk.js` pins each commit and checks Git blob IDs before loading the cache under `node_modules/.cobench/`. The cache is for development only.
 
 ```sh
 npm test
 KETTU_VERSION=v0.1.108 npm test
 ```
+
+For type checks, run `npm ci` followed by `npm run typecheck`. The checks fetch pinned v0.2.3 SDK declarations, check the host and browser JavaScript separately and strictly compile avatar, message and page command examples in `testing/contracts.ts`. TypeScript is a development dependency. The plugin and the test commands above run without it.
 
 The default is v0.2.3. These tests simulate session and paired-host behavior. Check real permissions, upgrades and paired devices in Kettu before release.
 

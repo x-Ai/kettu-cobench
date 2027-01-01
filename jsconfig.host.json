@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "types": [],
+    "module": "CommonJS",
+    "strict": false,
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true
+  },
+  "files": [
+    "sh.kettu/main.js",
+    "node_modules/.cobench/2d03a949cc7f41377660ed946d9c2027c99394b6/index.d.ts"
+  ]
+}

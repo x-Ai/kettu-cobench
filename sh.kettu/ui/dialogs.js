@@ -182,6 +182,42 @@ export function dialogContent(ui) {
     const editor = avatarEditor(ui,run)
     body = editor.body
     footer = editor.footer
+  } else if (type === 'draft') {
+    // Freeze the displayed conversation on open. A sync must not replace edits.
+    dialog.text ??= data.room.log
+      .filter(m => (m.kind === 'owner' || m.kind === 'bot') && m.text?.trim())
+      .map(m => (m.kind === 'owner' ? t('me') : m.who || m.tag) + '\n' + m.text)
+      .join('\n\n')
+    const busy = ops.attrs('dialog').disabled
+    const invalid = !dialog.text.trim() || dialog.text.length > 100000
+    async function copyDraft() {
+      try {
+        await navigator.clipboard.writeText(dialog.text)
+        dialog.feedback = 'copiedText'
+      } catch {
+        if (ui.dialog !== dialog) return
+        const field = document.querySelector('textarea#draftText')
+        if (field instanceof HTMLTextAreaElement) field.select()
+        dialog.feedback = 'copyManually'
+      }
+      if (ui.dialog === dialog) ui.draw()
+    }
+    body = [
+      h('label',{class:'field-label',for:'draftText'},t('draftPreview')),
+      h('textarea',{class:'field',id:'draftText',rows:10,maxlength:100000,value:dialog.text,
+        disabled:busy,oninput:e => {
+          dialog.text = e.target.value
+          dialog.feedback = null
+          ui.draw()
+        }}),
+      h('p',{class:'note'},t('draftHint')),
+      dialog.feedback && h('p',{role:'status',class:'note'},t(dialog.feedback))
+    ]
+    footer = [
+      button('copyText','copy',copyDraft,'line',{disabled:busy || invalid}),span('grow'),cancel,
+      button('draftOpen','open',() => run({type:'draft',text:dialog.text},'',true),
+        'primary',{...ops.attrs('dialog'),disabled:busy || invalid})
+    ]
   } else if (type === 'create') {
     dialog.selected ||= new Map()
     dialog.touched ||= {}

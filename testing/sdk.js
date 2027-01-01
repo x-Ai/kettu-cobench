@@ -17,7 +17,8 @@ const releases = {
     'kettu-tools.json': '2a7c4e70afc5f8787c44770c44ba11f01de48e32'
   }
 }
-const version = process.env.KETTU_VERSION || 'v0.2.3'
+const checking = process.argv.includes('--types')
+const version = checking ? 'v0.2.3' : process.env.KETTU_VERSION || 'v0.2.3'
 if (!Object.hasOwn(releases, version)) throw Error('Unsupported KETTU_VERSION: ' + version)
 const { commit, ...files } = releases[version]
 const cache = new URL('../node_modules/.cobench/' + commit + '/', import.meta.url)
@@ -27,6 +28,10 @@ const blob = data => createHash('sha1').update('blob ' + data.length + '\0').upd
 await mkdir(cache, { recursive: true })
 await Promise.all(Object.entries({
   ...files,
+  ...(checking && {
+    'index.d.ts': 'f229e95f0eb65a58a07bca20efc087780bcd78c4',
+    'files.d.ts': 'dd564a06c41db1e41c4b47350b637b17ad426ba0'
+  }),
   'testing-background.mjs': '700f6637d512b73a7e3eb60f999fad4d1dd6e67e',
   'testing-computer.mjs': '459f5233b94173af8dc6ed60dc604ef3fe9deb9d',
   'testing-sessions.mjs': '93eba553c59a1eeff1320b82f70e4ba5a97f2dc3',

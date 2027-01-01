@@ -57,7 +57,7 @@ export function composer(ui, rememberScroll = () => () => {}) {
   const drafts = new Map()
   let menu, active = 0
   const room = () => ui.data.room
-  const input = () => byId('input')
+  const input = () => /** @type {HTMLTextAreaElement & {composing?:boolean}} */ (byId('input'))
   const value = () => drafts.get(room().id) || ''
 
   let observed, width, lastRoom, lastPlaceholder
@@ -237,15 +237,15 @@ export function composer(ui, rememberScroll = () => () => {}) {
   }
 
   document.addEventListener('pointerdown',e => {
-    if (menu && !e.target.closest('#suggest,#at,#input')) hide()
+    if (menu && e.target instanceof Element && !e.target.closest('#suggest,#at,#input')) hide()
   })
   setInterval(() => {
     const since = ui.data?.round?.current?.since
     if (since == null) return
     const time = byId('elapsed')
-    if (time) time.firstChild.data = elapsed(since)
+    if (time) time.firstChild.nodeValue = elapsed(since)
     const live = byId('liveElapsed')
-    if (live) live.firstChild.data = formatTurnClock(since)
+    if (live) live.firstChild.nodeValue = formatTurnClock(since)
   },1000)
   return () => {
     if (menu && menu.room !== room().id) menu = null

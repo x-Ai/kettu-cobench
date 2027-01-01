@@ -1,4 +1,5 @@
 import { botAvatar } from './bot-avatar.js'
+import { ACK_MS } from './actions.js'
 import { turnDots } from './turn-dots.js'
 import { t, eventText, reason, formatTurnClock, formatTurnTokens } from './i18n.js'
 import { day, clock, markdown, highlights } from './text.js'
@@ -16,7 +17,7 @@ export function outbox(draw) {
   function submit(entry) {
     const {client, room, text} = entry
     entry.error = null
-    entry.timer = setTimeout(() => fail(entry, {code:'noAck'}), 10000)
+    entry.timer = setTimeout(() => fail(entry, {code:'noAck'}), ACK_MS)
     draw()
     try { kettu.postMessage({type:'send', client, room, text}) }
     catch { fail(entry, {code:'unexpected'}) }

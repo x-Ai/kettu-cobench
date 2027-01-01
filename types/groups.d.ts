@@ -33,18 +33,18 @@ export interface PluginSettings {
   autoCreateForNewProject: boolean
 }
 
-export interface PortableAvatar {
-  kind: 'animal' | 'mono'
-  id?: string
-  bg?: string
-  fg?: string
-  text?: string
-}
+export type AvatarPalette = 'fox' | 'slate' | 'sage' | 'plum' | 'rose' | 'cyan' | 'amber' | 'indigo'
+export type Preset = 'whale' | 'fox' | 'elephant' | 'penguin' | 'rabbit' | 'bear' | 'owl' | 'lion' | 'turtle' | 'snail' | 'bat' | 'lamb'
+export type Micah = 'maya' | 'leo' | 'chloe' | 'sam' | 'zoe' | 'kai' | 'nina' | 'max' | 'aria' | 'omar' | 'luna' | 'finn'
 
-export interface RoomAvatar extends PortableAvatar {
-  kind: 'animal' | 'mono' | 'photo'
-  data?: string
-}
+/** Normalized cards, after the host's packId/avatarId and old preset names are resolved. */
+export type PortableAvatar =
+  | { kind: 'preset'; preset: Preset; palette: AvatarPalette }
+  | { kind: 'monogram'; text: string; palette: AvatarPalette }
+  | { kind: 'pack'; pack: 'micah'; avatar: Micah }
+
+/** The page may save thumbnails locally. They are never part of a shared card. */
+export type RoomAvatar = PortableAvatar | { kind: 'photo'; src: string }
 
 export interface MemberSessionBinding {
   sid: string
@@ -98,29 +98,101 @@ export interface ToolCallSummary {
   detail?: string
 }
 
-export interface LogEntry {
+export interface MessageFields {
   id: number
   at: number
   who: string
   text: string
   tag: string
-  kind: 'owner' | 'bot' | 'system'
+}
+
+export interface BotMessage extends MessageFields {
+  kind: 'bot'
   sid?: string
   cut?: boolean
   replyTo?: number
-  mode?: string
+  mode?: 'mention' | 'all' | 'lead' | 'keyword' | 'model'
   author?: string
   source?: string
-  client?: string
-  native?: string
   thread?: string
   ticket?: string
   re?: { kind: 'ask' | 'back'; tag: string }
-  e?: string
-  a?: Record<string, unknown>
+  thinking?: string
+  thinkingMs?: number
   model?: string
   workspace?: string
   tools?: ToolCallSummary[]
+}
+
+export interface OwnerMessage extends MessageFields {
+  kind: 'owner'
+  client?: string
+  native?: string
+}
+
+export interface SystemMessage extends MessageFields {
+  kind: 'system'
+  e?: string
+  a?: Record<string, unknown>
+  author?: string
+}
+
+export type LogEntry = OwnerMessage | BotMessage | SystemMessage
+
+export interface PendingMessage {
+  seq: number
+  text: string
+  tags: string[]
+  mode?: 'lead' | 'all' | 'silent'
+  client?: string
+  from?: string
+  ticket?: string
+}
+
+export interface TurnJob {
+  tag: string
+  depth: number
+  key?: string
+  driver?: TurnDriver
+  request?: string
+  sid?: string
+  workSid?: string | null
+  retrySubmit?: boolean
+  delivery?: 'started' | 'sent' | 'queued' | 'steered' | 'interrupted'
+  turnBaseline?: number
+  verifySince?: number
+  queued?: boolean
+  held?: boolean
+  continuesAt?: number
+  resolvedModel?: string | null
+  resolvedCwd?: string | null
+  replyTo?: number
+  chain?: string[]
+  from?: string
+  ask?: string
+  back?: boolean
+  answerBy?: string
+}
+
+export interface ActiveRound {
+  token: string
+  seq: number
+  ticket: string
+  ownerTag: string
+  question: string
+  queue: TurnJob[]
+  job?: TurnJob | null
+  sent: number
+  delivered: number
+  limit: number
+  maxRounds: number
+  phase: 'routing' | 'next' | 'sending' | 'waiting'
+  since: number
+  route: {mode: NonNullable<BotMessage['mode']>; tags: string[]}
+  done: string[]
+  failed: string[]
+  warnedWorkspaces?: string[]
+  state?: 'sending' | 'working' | 'needs' | 'host' | 'queued' | 'quota' | 'paused'
 }
 
 export interface RoomRecord {
@@ -132,8 +204,8 @@ export interface RoomRecord {
   log: LogEntry[]
   memory: string
   memoryAt?: number
-  active: Record<string, unknown> | null
-  pending: Array<Record<string, unknown>>
+  active: ActiveRound | null
+  pending: PendingMessage[]
   seq: number
   seen?: number
   note: string
@@ -145,6 +217,7 @@ export interface RoomRecord {
   workspace: string
   limits?: GroupLimits
   recentClients?: string[]
+  helpWindow?: Array<{author: string; ticket: string; at: number; digest: string}>
 }
 
 export interface StoreIndex {
@@ -161,11 +234,21 @@ export interface StoreIndex {
 export interface CatalogModel {
   id: string
   name: string
+  efforts?: string[]
 }
 
 export interface ModelCatalog {
   fetchedAt: number
-  agents: Array<{ id: string; name: string; defaultModel: string | null; models: CatalogModel[] }>
+  agents: Array<{
+    id: string
+    name: string
+    harness: string | null
+    state: string
+    default: boolean
+    defaultModel: string | null
+    models: CatalogModel[]
+    efforts?: string[]
+  }>
   providers: Array<{ id: string; name: string; models: CatalogModel[] }>
 }
 
@@ -183,31 +266,30 @@ export interface PluginCapabilities {
   canDriveSessions: boolean
 }
 
-export type UiCommand =
+export interface RoomOptions {
+  keys?: string[]
+  replyMode?: ReplyMode
+  lead?: string
+  memory?: string
+  executionMode?: ExecutionMode
+  limits?: Partial<GroupLimits>
+}
+
+export type UiCommand = { opId?: string; room?: string } & (
   | { type: 'open' | 'scan' | 'sync' | 'refresh_catalog'; room?: string }
   | { type: 'pick'; id: string }
   | { type: 'seen'; room: string; seq: number }
   | { type: 'send'; room: string; client: string; text: string }
-  | { type: 'stop'; room: string; token: string }
-  | { type: 'focus'; room: string; id?: number; token?: string }
-  | {
-      type: 'create'
-      title: string
-      keys?: string[]
-      projectKey?: string | null
-      workspace?: string
-      executionMode?: ExecutionMode
-      limits?: Partial<GroupLimits>
-    }
-  | {
-      type: 'add_project_and_create'
-      path: string
-      title?: string
-      keys?: string[]
-      executionMode?: ExecutionMode
-      limits?: Partial<GroupLimits>
-    }
-  | { type: 'open_project_room'; projectKey: string; title?: string; keys?: string[] }
+  | { type: 'stop'; room: string; token?: string }
+  | { type: 'focus'; room: string; id: number; token?: never }
+  | { type: 'focus'; room: string; token: string; id?: never }
+  | { type: 'draft'; room: string; text: string }
+  | { type: 'avatar'; room: string; target: 'group'; key?: never; avatar: RoomAvatar | null }
+  | { type: 'avatar'; room: string; target: 'member'; key: string; avatar: RoomAvatar | null }
+  | (RoomOptions & { type: 'create'; title: string; projectKey?: string | null; workspace?: string })
+  | (RoomOptions & { type: 'add_project_and_create'; path: string; title?: string })
+  | { type: 'open_project_room'; projectKey: string; title?: string; keys?: string[];
+      executionMode?: ExecutionMode; limits?: Partial<GroupLimits> }
   | { type: 'room_workspace'; room: string; projectKey?: string | null; workspace?: string }
   | { type: 'room_execution'; room: string; executionMode: ExecutionMode }
   | { type: 'room_limits'; room: string; limits: Partial<GroupLimits> }
@@ -221,7 +303,8 @@ export type UiCommand =
       model?: string | null
       effort?: ReasoningEffort | null
     }
-  | { type: 'mode'; room: string; mode: ReplyMode; key?: string }
+  | { type: 'mode'; room: string; mode: Exclude<ReplyMode, 'lead'> }
+  | { type: 'mode'; room: string; mode: 'lead'; key: string }
   | { type: 'rename'; room: string; title: string }
   | { type: 'role'; room: string; key: string; role: string }
   | { type: 'authorize'; room: string; key: string; on: boolean }
@@ -231,3 +314,16 @@ export type UiCommand =
   | { type: 'clear' | 'delete'; room: string; confirmed: true }
   | { type: 'share'; host: string; id: string; on: boolean }
   | { type: 'guest'; host: string; on: boolean }
+)
+
+export interface PageReceipt {
+  receipts?: true
+  opId?: string
+  done?: UiCommand['type']
+  accepted?: string
+  sync?: boolean
+  refreshNeeded?: boolean
+  error?: {code: string; a?: Record<string, unknown>; client?: string}
+  warning?: {code: string; a?: Record<string, unknown>}
+  notice?: string
+}
