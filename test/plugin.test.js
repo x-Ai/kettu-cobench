@@ -562,7 +562,7 @@ test('longest member lists keep full handles and quota text within view limits',
 
 test('Kettu loads the localized catalog, original views and bilingual tool description', () => {
   const { entry, manifest } = world().plugin
-  assert.equal(manifest.version, '0.0.1')
+  assert.equal(manifest.version, '0.0.2')
   assert.equal(entry.kettu, '>=0.1.108')
   assert.equal(manifest.license, 'AGPL-3.0-only')
   assert.equal(typeof manifest.description, 'string')
