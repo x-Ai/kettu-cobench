@@ -1,0 +1,35 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "gradient-text",
+        "value": "*",
+        "files": [
+          "sh.kettu/ui/index.html"
+        ],
+        "createdAt": "2027-01-01T14:51:10.255Z",
+        "reason": "Codex verified the HTML entries have no gradient text. Their linked stylesheet only uses it for the existing live Bot activity indicator with a reduced-motion fallback."
+      },
+      {
+        "rule": "gradient-text",
+        "value": "*",
+        "files": [
+          "preview/index.html"
+        ],
+        "createdAt": "2027-01-01T14:51:10.271Z",
+        "reason": "Codex verified the HTML entries have no gradient text. Their linked stylesheet only uses it for the existing live Bot activity indicator with a reduced-motion fallback."
+      },
+      {
+        "rule": "gradient-text",
+        "value": "*",
+        "files": [
+          "sh.kettu/ui/style.css"
+        ],
+        "createdAt": "2027-01-01T14:51:55.817Z",
+        "reason": "Codex verified .ks-status__label.is-shimmer indicates a running Bot turn and respects reduced motion."
+      }
+    ]
+  }
+}

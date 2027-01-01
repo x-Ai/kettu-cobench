@@ -1,0 +1,160 @@
+/* Kettu v0.2.4 · Copyright (C) 2026 Amigoer · SPDX-License-Identifier: AGPL-3.0-only
+   https://github.com/KettuAI/Kettu/tree/v0.2.4/src/renderer/src/styles
+   session/thread.css and affect/composer.css with fallbacks for missing frame tokens. */
+@property --thread-column-drag {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+/* The session view: the thread's column, which the composer under it keeps to. */
+.ks-session {
+  /* The default width for the chosen Appearance preset, scaled with the prose size. */
+  --thread-column-preset: calc(48 * var(--prose-size, calc(15px * var(--ui-scale, 1))) + 8px);
+  /* The width the user dragged the column to, else the chosen preset's. */
+  --thread-column: var(--thread-column-set, var(--thread-column-preset));
+}
+:root[data-conversation-width='wide'] .ks-session {
+  --thread-column-preset: calc(72 * var(--prose-size, calc(15px * var(--ui-scale, 1))) + 8px);
+}
+
+.ks-thread__column {
+  max-width: calc(var(--thread-column) + 64px);
+}
+.ks-thread__column[data-thread-width-dragging] {
+  max-width: calc(var(--thread-column-drag) + 64px);
+}
+[data-thread-column][data-thread-width-dragging] {
+  max-width: var(--thread-column-drag);
+}
+
+/* The handles on the column's side edges, in the room the column's padding leaves: a full-height
+   hairline guide and a pointer-tracking grip pill that rise into view while hovered, focused, or
+   dragged. */
+.ks-width-grip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  cursor: col-resize;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+  &::after {
+    content: '';
+    position: absolute;
+    inset-block: 0;
+    left: 50%;
+    width: var(--hairline, 1px);
+    pointer-events: none;
+    background: linear-gradient(
+      to bottom,
+      transparent,
+      var(--border-strong) 20px,
+      var(--border-strong) calc(100% - 20px),
+      transparent
+    );
+    opacity: 0;
+    translate: -50% 0;
+    transition: opacity var(--duration-frame-rise, 200ms) var(--ease-standard, ease);
+  }
+  &::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    z-index: 1;
+    width: 3px;
+    height: 40px;
+    border-radius: var(--radius-xs, 2px);
+    background: var(--thread-faint, var(--text-tertiary));
+    opacity: 0;
+    pointer-events: none;
+    translate: -50% calc(-50% + var(--ks-grip-offset, 0px));
+    transform: scaleY(0.6);
+    transition:
+      opacity var(--duration-frame-rise, 200ms) var(--ease-standard, ease),
+      transform var(--duration-card-in, 240ms) var(--ease-out-quint, cubic-bezier(0.22, 1, 0.36, 1)),
+      background-color var(--duration-fast, 150ms) var(--ease-standard, ease);
+  }
+  /* A short wait before it shows, so a pointer only crossing the margin leaves no flicker. */
+  &:hover::after {
+    opacity: 0.65;
+    transition-delay: calc(90ms * var(--motion-scale, 1));
+  }
+  &:hover::before {
+    opacity: 0.55;
+    transform: none;
+    transition-delay: calc(90ms * var(--motion-scale, 1));
+  }
+  &:focus-visible::after {
+    opacity: 0.65;
+    transition-delay: 0ms;
+  }
+  &:focus-visible::before {
+    opacity: 0.55;
+    transform: none;
+    transition-delay: 0ms;
+  }
+  &[data-dragging]::after {
+    opacity: 1;
+    transition-delay: 0ms;
+  }
+  &[data-dragging]::before {
+    background: var(--thread-muted, var(--text-secondary));
+    opacity: 0.9;
+    transform: scale(1.33, 1.08);
+    transition-delay: 0ms;
+  }
+}
+.ks-width-grip[data-side='left'] {
+  left: 20px;
+  translate: -50% 0;
+}
+.ks-width-grip[data-side='right'] {
+  right: 20px;
+  translate: 50% 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ks-width-grip::before,
+  .ks-width-grip::after {
+    transition: none;
+  }
+}
+:root[data-reduce-motion='always'] :is(.ks-width-grip::before, .ks-width-grip::after) {
+  transition: none;
+}
+
+/* The handle on the card's top edge: its padding and 4px above it, clear of the corners. It shows
+   a short bar while hovered, focused or dragged. */
+.kettu-prompt-grip {
+  position: absolute;
+  inset: -18px 10px auto;
+  z-index: 1;
+  height: calc(18px * var(--ui-scale, 1));
+  cursor: ns-resize;
+  touch-action: none;
+  outline: none;
+}
+.kettu-prompt-grip::after {
+  content: '';
+  position: absolute;
+  top: 9px;
+  left: 50%;
+  width: 32px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--composer-faint, var(--text-tertiary));
+  opacity: 0;
+  translate: -50% 0;
+  transition: opacity var(--duration-fast, 150ms);
+}
+.kettu-prompt-grip:hover::after,
+.kettu-prompt-grip:focus-visible::after,
+.kettu-prompt-grip[data-dragging]::after {
+  opacity: 1;
+}
+.kettu-prompt-grip[data-dragging]::after {
+  background: var(--composer-muted, var(--text-secondary));
+}
